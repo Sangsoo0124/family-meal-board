@@ -210,12 +210,14 @@ npm run dev                      # http://localhost:8788 에서 실행
 
 ## Cloudflare Pages + D1 배포
 
+운영 주소: https://family-meal-board.pages.dev (GitHub `main` 푸시마다 자동 배포)
+
 1. D1 데이터베이스 만들기 (이미 있으면 건너뜀)
    ```bash
    npx wrangler d1 create family-meal-db
    ```
-2. 출력된 `database_id` 를 `wrangler.toml` 의 `[[d1_databases]]` 에서
-   `REPLACE_WITH_YOUR_D1_DATABASE_ID` 대신 넣습니다.
+2. 출력된 `database_id` 를 `wrangler.toml` 의 `[[d1_databases]]` 에 넣습니다.
+   (운영 데이터베이스 `family-meal-db` 의 실제 아이디가 이미 들어가 있습니다.)
 3. 운영 D1에 스키마 적용
    ```bash
    npm run db:migrate:remote
@@ -242,12 +244,13 @@ npm run dev                      # http://localhost:8788 에서 실행
    환경 변수가 없으면 알림 없이 동작합니다.
 
 ### 배포 직후 바로 할 일 체크리스트
-- [ ] `wrangler.toml` 의 `database_id` 를 실제 D1 ID 로 교체
-- [ ] 운영 D1에 `npm run db:migrate:remote` 적용
-- [ ] Pages 프로젝트에 D1 바인딩 `DB` → `family-meal-db` 연결
+- [x] `wrangler.toml` 의 `database_id` 를 실제 D1 ID 로 교체
+- [x] 운영 D1에 스키마 적용
+- [x] Pages 프로젝트에 D1 바인딩 `DB` → `family-meal-db` 연결
 - [ ] (선택) `KAKAO_REST_API_KEY` 환경 변수 등록
-- [ ] (선택) 새 방 알림용 `NTFY_TOPIC` 비밀값 등록 + 핸드폰 ntfy 앱에서 같은 주제 구독 (주제 값은 저장소에 적지 않기)
-- [ ] 사이트에 들어가 ‘새 방 만들기’ → 방 코드 확인 → 가족과 ‘방 들어가기’ 테스트
+- [x] 새 방 알림용 `NTFY_TOPIC` 비밀값 등록 (주제 값은 저장소에 적지 않기)
+- [ ] 핸드폰 ntfy 앱에서 같은 주제 구독 확인
+- [x] 사이트에서 테스트 방 생성·입장·투표·식단·장보기·공유·댓글 확인 후 테스트 방 삭제
 
 ## 테스트
 
