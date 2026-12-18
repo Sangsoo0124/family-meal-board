@@ -6,7 +6,7 @@
   "description": "다자녀 가족을 위한 방 코드 기반 주간 식단·인분 환산·장보기(가격·단골 구매처) 웹앱",
   "scripts": {
     "test": "node --test tests/api.test.mjs",
-    "dev": "wrangler pages dev public --d1 DB=family-meal-db",
+    "dev": "wrangler pages dev public",
     "db:migrate:local": "wrangler d1 execute family-meal-db --local --file=./db/schema.sql",
     "db:migrate:remote": "wrangler d1 execute family-meal-db --remote --file=./db/schema.sql",
     "deploy": "wrangler pages deploy public --project-name=family-meal-board"

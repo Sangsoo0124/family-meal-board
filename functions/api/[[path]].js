@@ -9,7 +9,14 @@ const SESSION_DAYS = 30;
 const PBKDF2_ITERATIONS = 60000; // Workers 무료 CPU 한도를 고려한 값
 const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 const CODE_LENGTH = 6;
-const MAX_ROOMS = 500;
+const MAX_ROOMS = 5000;
+const MAX_ROOM_PHOTO_CHARS = 3000000; // 방별 사진 총량 상한(약 2.2MB)
+const RATE_LIMITS = {
+  createRoom: { limit: 5, windowSeconds: 86400, label: "방 만들기" },
+  roomPreview: { limit: 30, windowSeconds: 600, label: "방 코드 확인" },
+  join: { limit: 30, windowSeconds: 600, label: "방 들어가기" },
+  comment: { limit: 20, windowSeconds: 3600, label: "댓글 작성" },
+};
 const MAX_MEMBERS_PER_ROOM = 30;
 const MAX_RECIPES_PER_ROOM = 200;
 const MAX_STORES_PER_ROOM = 30;
@@ -414,6 +421,26 @@ function parsePassword(value) {
   return pw;
 }
 const normalizeCode = (v) => (typeof v === "string" ? v.toUpperCase().replace(/[^A-Z0-9]/g, "") : "");
+// 개인 비밀번호: 숫자 4자리. 기존 구성원 이름으로 다시 들어올 때 본인 확인에 쓴다.
+function parsePin(value) {
+  const pin = typeof value === "number" ? String(value) : (typeof value === "string" ? value.trim() : "");
+  if (!/^\d{4}$/.test(pin)) fail(400, "개인 비밀번호는 숫자 4자리로 정해 주세요.");
+  return pin;
+}
+// 조리 순서처럼 줄바꿈이 의미 있는 글은 줄바꿈을 보존한다.
+function parseMultilineText(value, max, label) {
+  if (value === undefined || value === null) return "";
+  if (typeof value !== "string") fail(400, `${label} 항목 형식이 올바르지 않습니다.`);
+  const lines = value.normalize("NFKC").replace(/\r\n?/g, "\n")
+    .replace(/[\uFE00-\uFE0F\u0000-\u0009\u000B-\u001F\u007F-\u009F]/g, "")
+    .replace(/\p{Cf}/gu, "").normalize("NFC")
+    .split("\n").map((line) => line.trim().replace(/\s+/g, " "));
+  while (lines.length && !lines[0]) lines.shift();
+  while (lines.length && !lines[lines.length - 1]) lines.pop();
+  const text = lines.join("\n").replace(/\n{3,}/g, "\n\n");
+  if (charLen(text) > max) fail(400, `${label} 항목은 ${max}자 이내로 입력해 주세요.`);
+  return text;
+}
 
 async function readJson(request, maxBytes = MAX_BODY_BYTES) {
   const text = await request.text();
@@ -457,6 +484,16 @@ const SHARE_RECIPE_COLUMNS = [
 const SHARE_COMMENT_COLUMNS = [
   ["photo_data", "TEXT"],
 ];
+const EXTRA_COLUMNS = {
+  rooms: [["last_active_at", "TEXT"]],
+  members: [
+    ["pin_salt", "TEXT"], ["pin_hash", "TEXT"], ["pin_iterations", "INTEGER"],
+    ["pin_fail_count", "INTEGER NOT NULL DEFAULT 0"], ["pin_locked_until", "TEXT"],
+  ],
+  menu_votes: [["week_start", "TEXT NOT NULL DEFAULT ''"]],
+  shopping_items: [["manual_qty", "REAL"], ["auto_qty", "REAL"]],
+  price_history: [["shopping_item_id", "TEXT"]],
+};
 function ensureShareSchema(env) {
   const db = env.DB;
   if (!db) return Promise.resolve();
@@ -486,6 +523,42 @@ function ensureShareSchema(env) {
     }
     await run(env, "CREATE INDEX IF NOT EXISTS idx_recipes_shared ON recipes(is_shared, shared_at)");
     await run(env, "CREATE INDEX IF NOT EXISTS idx_recipe_comments_recipe ON recipe_comments(recipe_id, created_at)");
+    // 배포 전 개선으로 추가된 컬럼·테이블을 기존 데이터베이스에도 자동 보강한다.
+    for (const [table, columns] of Object.entries(EXTRA_COLUMNS)) {
+      const existing = new Set((await all(env, `PRAGMA table_info(${table})`)).map((c) => c.name));
+      if (!existing.size) continue;
+      for (const [name, def] of columns) {
+        if (!existing.has(name)) await run(env, `ALTER TABLE ${table} ADD COLUMN ${name} ${def}`);
+      }
+    }
+    await run(env, `CREATE TABLE IF NOT EXISTS rate_limits (
+      key TEXT PRIMARY KEY,
+      count INTEGER NOT NULL DEFAULT 0,
+      window_start INTEGER NOT NULL,
+      updated_at TEXT NOT NULL
+    )`);
+    await run(env, "CREATE INDEX IF NOT EXISTS idx_rate_limits_window ON rate_limits(window_start)");
+    await run(env, "CREATE INDEX IF NOT EXISTS idx_votes_week ON menu_votes(room_id, week_start)");
+    // 예전 menu_votes 의 UNIQUE(recipe_id, member_id) 는 주별 투표를 막으므로 테이블을 다시 만든다.
+    const voteTable = await first(env, "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'menu_votes'");
+    if (voteTable && /UNIQUE\s*\(\s*recipe_id\s*,\s*member_id\s*\)/i.test(voteTable.sql || "")) {
+      await run(env, `CREATE TABLE menu_votes_new (
+        id TEXT PRIMARY KEY,
+        room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+        recipe_id TEXT NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
+        member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+        week_start TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        UNIQUE (recipe_id, member_id, week_start)
+      )`);
+      await run(env, `INSERT OR IGNORE INTO menu_votes_new (id, room_id, recipe_id, member_id, week_start, created_at)
+        SELECT id, room_id, recipe_id, member_id, COALESCE(week_start, ''), created_at FROM menu_votes`);
+      await run(env, "DROP TABLE menu_votes");
+      await run(env, "ALTER TABLE menu_votes_new RENAME TO menu_votes");
+      await run(env, "CREATE INDEX IF NOT EXISTS idx_votes_room ON menu_votes(room_id)");
+      await run(env, "CREATE INDEX IF NOT EXISTS idx_votes_recipe ON menu_votes(recipe_id)");
+      await run(env, "CREATE INDEX IF NOT EXISTS idx_votes_week ON menu_votes(room_id, week_start)");
+    }
   })().catch((e) => {
     shareSchemaReady.delete(db);
     throw e;
@@ -532,6 +605,47 @@ async function getAuth(request, env) {
   };
 }
 
+// ---------- 속도 제한 / 사진 쿼터 ----------
+
+function clientIp(request) {
+  const cf = request.headers.get("cf-connecting-ip");
+  if (cf) return cf.trim();
+  const xff = request.headers.get("x-forwarded-for");
+  if (xff) return xff.split(",")[0].trim();
+  return "unknown";
+}
+// 접속 주소(또는 구성원) 해시 기준 고정 구간 속도 제한. 원본 주소는 저장하지 않는다.
+async function checkRateLimit(env, bucketKey, rule) {
+  await ensureShareSchema(env);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const windowStart = Math.floor(nowSec / rule.windowSeconds) * rule.windowSeconds;
+  const key = await sha256Hex(`${bucketKey}|${windowStart}`);
+  const row = await first(env, "SELECT count FROM rate_limits WHERE key = ?", key);
+  const count = (row ? row.count : 0) + 1;
+  if (row) await run(env, "UPDATE rate_limits SET count = ?, updated_at = ? WHERE key = ?", count, nowIso(), key);
+  else await run(env, "INSERT INTO rate_limits (key, count, window_start, updated_at) VALUES (?, ?, ?, ?)", key, count, windowStart, nowIso());
+  // 오래된 구간 기록은 가끔 정리한다.
+  if (count === 1) await run(env, "DELETE FROM rate_limits WHERE window_start < ?", nowSec - 2 * 86400);
+  if (count > rule.limit) {
+    fail(429, `${rule.label} 요청이 너무 잦아요. 잠시 후 다시 시도해 주세요.`);
+  }
+}
+const checkIpRateLimit = (env, request, action) =>
+  checkRateLimit(env, `${action}|ip|${clientIp(request)}`, RATE_LIMITS[action]);
+
+async function roomPhotoChars(env, roomId) {
+  const r = await first(env, "SELECT COALESCE(SUM(LENGTH(photo_data)), 0) AS c FROM recipes WHERE room_id = ?", roomId);
+  const c = await first(env, "SELECT COALESCE(SUM(LENGTH(photo_data)), 0) AS c FROM recipe_comments WHERE room_id = ?", roomId);
+  return (r ? r.c : 0) + (c ? c.c : 0);
+}
+async function assertPhotoQuota(env, roomId, newChars, replacingChars = 0) {
+  if (!newChars) return;
+  const total = await roomPhotoChars(env, roomId);
+  if (total - replacingChars + newChars > MAX_ROOM_PHOTO_CHARS) {
+    fail(409, "우리 방 사진 저장 공간이 가득 찼어요. 쓰지 않는 레시피·댓글 사진을 지운 뒤 다시 올려 주세요.");
+  }
+}
+
 // ---------- 분류/환산/주의 표시 ----------
 
 function categoryLabel(key) {
@@ -557,6 +671,34 @@ function roundNice(v) {
   return Math.round(v * 10) / 10;
 }
 const roundQty = (v) => Math.round(v * 10) / 10;
+// 소량 재료가 반올림으로 0이 되어 사라지지 않게 최소값을 남긴다.
+function roundShoppingQty(v) {
+  if (!(v > 0)) return 0;
+  const r = roundNice(v);
+  return r > 0 ? r : Math.max(0.01, Math.round(v * 100) / 100);
+}
+// 장보기 합산용 단위 환산: 같은 종류 단위는 기준 단위로 바꿔 합친다.
+const UNIT_CONVERSIONS = {
+  g: ["g", 1], "그램": ["g", 1], kg: ["g", 1000], "킬로그램": ["g", 1000],
+  ml: ["ml", 1], "밀리리터": ["ml", 1], l: ["ml", 1000], "리터": ["ml", 1000],
+  "큰술": ["큰술", 1], "테이블스푼": ["큰술", 1], "작은술": ["큰술", 1 / 3], "티스푼": ["큰술", 1 / 3],
+};
+function canonicalUnit(unit) {
+  const raw = normalizeDisplayText(unit || "");
+  const hit = UNIT_CONVERSIONS[raw.toLowerCase()] || UNIT_CONVERSIONS[raw];
+  return hit ? { unit: hit[0], factor: hit[1] } : { unit: raw, factor: 1 };
+}
+// 장보기 합산용 재료 동의어 정규화 (안전하게 같은 재료인 것만).
+const INGREDIENT_SYNONYMS = {
+  "달걀": "계란", "쇠고기": "소고기", "고추가루": "고춧가루", "후추가루": "후춧가루",
+  "간마늘": "다진 마늘", "다진마늘": "다진 마늘", "잘익은김치": "김치", "익은김치": "김치",
+};
+function canonicalIngredient(name) {
+  const display = normalizeDisplayText(name || "");
+  const canonical = INGREDIENT_SYNONYMS[normKey(display)] || display;
+  return { name: canonical, nameNorm: normKey(canonical) };
+}
+const shoppingKeyOf = (name, unit) => `${canonicalIngredient(name).nameNorm}|${normKey(canonicalUnit(unit).unit)}`;
 const fmtQty = (n) => {
   const v = Math.round(Number(n) * 100) / 100;
   if (!isFinite(v)) return "";
@@ -633,7 +775,7 @@ function serializeRoom(row) {
 function serializeMember(row, meId) {
   return {
     id: row.id, name: row.name, role: row.role, avoid: parseJsonArray(row.avoid),
-    isMe: row.id === meId, createdAt: row.created_at,
+    isMe: row.id === meId, hasPin: !!row.pin_hash, createdAt: row.created_at,
   };
 }
 function serializeRecipe(row, roomRow, votesByRecipe, members, meId, commentsByRecipe) {
@@ -642,7 +784,7 @@ function serializeRecipe(row, roomRow, votesByRecipe, members, meId, commentsByR
     .filter((i) => i && typeof i.name === "string")
     .map((i) => ({
       name: i.name, qty: Number(i.qty), unit: typeof i.unit === "string" ? i.unit : "",
-      scaledQty: roundNice(Number(i.qty) * factor),
+      scaledQty: roundShoppingQty(Number(i.qty) * factor),
     }));
   const votes = votesByRecipe.get(row.id) || [];
   return {
@@ -656,7 +798,7 @@ function serializeRecipe(row, roomRow, votesByRecipe, members, meId, commentsByR
     sharedAt: row.shared_at || null,
     forkedFromRecipeId: row.forked_from_recipe_id || null,
     forkedFromRoomName: row.forked_from_room_name || "",
-    photoData: row.photo_data || null,
+    hasPhoto: !!row.photo_data, photoData: null,
     commentCount: (commentsByRecipe && commentsByRecipe.get(row.id)) || 0,
   };
 }
@@ -666,7 +808,7 @@ function serializeSharedRecipe(row, roomRow, commentCount, myRoomId) {
     .filter((i) => i && typeof i.name === "string")
     .map((i) => ({
       name: i.name, qty: Number(i.qty), unit: typeof i.unit === "string" ? i.unit : "",
-      scaledQty: roundNice(Number(i.qty) * factor),
+      scaledQty: roundShoppingQty(Number(i.qty) * factor),
     }));
   return {
     id: row.id, title: row.title, description: row.description || "", category: recipeCategoryOf(row.category),
@@ -676,18 +818,20 @@ function serializeSharedRecipe(row, roomRow, commentCount, myRoomId) {
     sharedAt: row.shared_at || null,
     createdAt: row.created_at, updatedAt: row.updated_at,
     forkedFromRoomName: row.forked_from_room_name || "",
-    photoData: row.photo_data || null,
+    hasPhoto: !!row.photo_data, photoData: null,
     commentCount: commentCount || 0,
     factor: Math.round(factor * 1000) / 1000,
     myBaseServings: roomRow ? roomRow.base_servings : null,
   };
 }
-function serializeComment(row, auth) {
+function serializeComment(row, auth, recipeRoomId = null) {
+  const isMine = row.room_id === auth.roomId && row.author_member_id === auth.memberId;
   return {
     id: row.id, recipeId: row.recipe_id,
     roomName: row.room_name, authorName: row.author_name,
-    content: row.content, photoData: row.photo_data || null, createdAt: row.created_at,
-    isMine: row.room_id === auth.roomId && row.author_member_id === auth.memberId,
+    content: row.content, hasPhoto: !!row.photo_data, photoData: null, createdAt: row.created_at,
+    isMine,
+    canDelete: isMine || (recipeRoomId !== null && recipeRoomId === auth.roomId),
   };
 }
 function serializeStore(row) {
@@ -733,9 +877,9 @@ function parseIngredientsInput(value) {
   return out;
 }
 
-async function recipeToPayload(env, row, roomRow, members, meId) {
+async function recipeToPayload(env, row, roomRow, members, meId, weekStart = mondayOf(kstToday())) {
   const voteRows = await all(env, `SELECT v.member_id, m.name FROM menu_votes v JOIN members m ON m.id = v.member_id
-    WHERE v.recipe_id = ? ORDER BY v.created_at ASC, v.rowid ASC`, row.id);
+    WHERE v.recipe_id = ? AND v.week_start = ? ORDER BY v.created_at ASC, v.rowid ASC`, row.id, weekStart);
   const map = new Map([[row.id, voteRows.map((v) => ({ memberId: v.member_id, name: v.name }))]]);
   const cc = await first(env, "SELECT COUNT(*) AS c FROM recipe_comments WHERE recipe_id = ?", row.id);
   const commentsMap = new Map([[row.id, cc ? cc.c : 0]]);
@@ -811,12 +955,38 @@ function guessStoreCategories(name, categoryName, type) {
   return cats;
 }
 
+// ---------- 새 방 알림 (선택) ----------
+
+// 새 방이 만들어지면 운영자 핸드폰으로 알림을 보낸다.
+// 주제 이름은 공개 저장소에 넣지 않고 환경 변수 비밀값 NTFY_TOPIC 으로만 받는다.
+// 알림 내용에는 방 이름·코드·이름·동네 같은 개인정보를 넣지 않는다.
+function notifyNewRoom(env, ctx, baseServings, totalRooms) {
+  const topic = env && typeof env.NTFY_TOPIC === "string" ? env.NTFY_TOPIC.trim() : "";
+  if (!topic) return;
+  const server = (typeof env.NTFY_SERVER === "string" && env.NTFY_SERVER.trim()
+    ? env.NTFY_SERVER.trim() : "https://ntfy.sh").replace(/\/+$/, "");
+  const sending = fetch(`${server}/`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      topic,
+      title: "우리집 식탁",
+      message: `새 방이 만들어졌어요 (기준 ${baseServings}인분, 전체 방 ${totalRooms}개)`,
+      priority: 4, // 높음(high)
+      tags: ["house"],
+    }),
+  }).catch(() => { /* 알림 실패는 방 생성을 막지 않는다 */ });
+  if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(sending);
+}
+
 // ---------- 방 만들기 / 들어가기 ----------
 
-async function handleCreateRoom(request, env) {
+async function handleCreateRoom(request, env, ctx) {
   // 예전 DB(recipes.category 없음)에 새 방의 시드 레시피를 넣기 전에 먼저 보강한다.
   await ensureShareSchema(env);
+  await checkIpRateLimit(env, request, "createRoom");
   const body = await readJson(request);
+  const pin = parsePin(body.pin);
   const roomName = parseName(body.roomName, "방 이름", 40);
   const ownerName = parseName(body.name, "내 이름", 20);
   const baseServings = body.baseServings === undefined ? 4 : parseServings(body.baseServings);
@@ -824,7 +994,13 @@ async function handleCreateRoom(request, env) {
   const avoid = parseAvoid(body.avoid) || [];
   const password = body.password === undefined || body.password === null || body.password === "" ? null : parsePassword(body.password);
 
-  const countRow = await first(env, "SELECT COUNT(*) AS c FROM rooms");
+  let countRow = await first(env, "SELECT COUNT(*) AS c FROM rooms");
+  if (countRow && countRow.c >= MAX_ROOMS) {
+    // 상한에 닿으면 1년 넘게 아무 활동이 없는 방부터 정리하고 다시 센다.
+    const cutoff = new Date(Date.now() - 365 * 86400000).toISOString();
+    await run(env, "DELETE FROM rooms WHERE COALESCE(last_active_at, created_at) < ?", cutoff);
+    countRow = await first(env, "SELECT COUNT(*) AS c FROM rooms");
+  }
   if (countRow && countRow.c >= MAX_ROOMS) fail(503, "지금은 새 방을 만들 수 없어요. 잠시 후 다시 시도해 주세요.");
 
   let code = null;
@@ -843,12 +1019,14 @@ async function handleCreateRoom(request, env) {
     salt = randomHex(16);
     hash = await hashSecret(password, salt);
   }
-  await run(env, `INSERT INTO rooms (id, name, code, region, base_servings, pass_salt, pass_hash, pass_iterations, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    roomId, roomName, code, region, baseServings, salt, hash, password ? PBKDF2_ITERATIONS : null, now);
-  await run(env, `INSERT INTO members (id, room_id, name, name_norm, role, avoid, created_at, last_active_at)
-    VALUES (?, ?, ?, ?, 'owner', ?, ?, ?)`,
-    memberId, roomId, ownerName, normKey(ownerName), JSON.stringify(avoid), now, now);
+  const pinSalt = randomHex(16);
+  const pinHash = await hashSecret(pin, pinSalt);
+  await run(env, `INSERT INTO rooms (id, name, code, region, base_servings, pass_salt, pass_hash, pass_iterations, created_at, last_active_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    roomId, roomName, code, region, baseServings, salt, hash, password ? PBKDF2_ITERATIONS : null, now, now);
+  await run(env, `INSERT INTO members (id, room_id, name, name_norm, role, avoid, created_at, last_active_at, pin_salt, pin_hash, pin_iterations)
+    VALUES (?, ?, ?, ?, 'owner', ?, ?, ?, ?, ?, ?)`,
+    memberId, roomId, ownerName, normKey(ownerName), JSON.stringify(avoid), now, now, pinSalt, pinHash, PBKDF2_ITERATIONS);
 
   for (const seed of SEED_RECIPES) {
     const ingredients = seed.ingredients.map(([name, qty, unit]) => ({ name, qty, unit }));
@@ -858,21 +1036,27 @@ async function handleCreateRoom(request, env) {
   }
 
   const cookie = await createSession(env, request, roomId, memberId);
+  const totalRow = await first(env, "SELECT COUNT(*) AS c FROM rooms");
+  notifyNewRoom(env, ctx, baseServings, totalRow ? totalRow.c : 1);
   const roomRow = await first(env, "SELECT * FROM rooms WHERE id = ?", roomId);
   const memberRow = await first(env, "SELECT * FROM members WHERE id = ?", memberId);
   return json({ room: serializeRoom(roomRow), me: serializeMember(memberRow, memberId), isNew: true }, 201, { "set-cookie": cookie });
 }
 
-async function handleRoomPreview(env, url) {
+async function handleRoomPreview(request, env, url) {
+  await checkIpRateLimit(env, request, "roomPreview");
   const code = normalizeCode(url.searchParams.get("code") || "");
   if (code.length !== CODE_LENGTH) fail(400, "방 코드는 영문·숫자 6자리입니다.");
-  const room = await first(env, "SELECT id, name, pass_hash FROM rooms WHERE code = ?", code);
+  const room = await first(env, "SELECT id, pass_hash FROM rooms WHERE code = ?", code);
   if (!room) fail(404, "그런 방 코드가 없어요. 방 코드를 다시 확인해 주세요.");
   const cnt = await first(env, "SELECT COUNT(*) AS c FROM members WHERE room_id = ?", room.id);
-  return json({ exists: true, name: room.name, memberCount: cnt ? cnt.c : 0, hasPassword: !!room.pass_hash });
+  // 방 이름은 미리보기에서 알려 주지 않는다(코드 열거로 방 정보가 새는 것을 줄인다).
+  return json({ exists: true, memberCount: cnt ? cnt.c : 0, hasPassword: !!room.pass_hash });
 }
 
 async function handleJoin(request, env) {
+  await ensureShareSchema(env);
+  await checkIpRateLimit(env, request, "join");
   const body = await readJson(request);
   const code = normalizeCode(body.code || "");
   if (code.length !== CODE_LENGTH) fail(400, "방 코드는 영문·숫자 6자리입니다.");
@@ -904,6 +1088,32 @@ async function handleJoin(request, env) {
   let member = await first(env, "SELECT * FROM members WHERE room_id = ? AND name_norm = ?", room.id, nameNorm);
   let isNew = false;
   if (member) {
+    // 기존 구성원 이름으로 다시 들어올 때는 개인 비밀번호로 본인 확인을 한다(방장 사칭 방지).
+    if (member.pin_locked_until && member.pin_locked_until > now) {
+      fail(429, "개인 비밀번호를 여러 번 틀렸어요. 5분 뒤에 다시 시도해 주세요.");
+    }
+    const pin = parsePin(body.pin);
+    if (member.pin_hash) {
+      const pinHash = await hashSecret(pin, member.pin_salt, member.pin_iterations || PBKDF2_ITERATIONS);
+      if (!timingSafeEqual(pinHash, member.pin_hash)) {
+        const fails = (member.pin_fail_count || 0) + 1;
+        if (fails >= 5) {
+          const until = new Date(Date.now() + LOCK_MINUTES * 60000).toISOString();
+          await run(env, "UPDATE members SET pin_fail_count = 0, pin_locked_until = ? WHERE id = ?", until, member.id);
+          fail(429, "개인 비밀번호를 여러 번 틀려 5분 동안 잠갔어요. 잊으셨으면 방장에게 초기화를 부탁해 주세요.");
+        }
+        await run(env, "UPDATE members SET pin_fail_count = ? WHERE id = ?", fails, member.id);
+        fail(401, "개인 비밀번호가 맞지 않아요. 잊으셨으면 방장에게 초기화를 부탁해 주세요.");
+      }
+      await run(env, "UPDATE members SET pin_fail_count = 0, pin_locked_until = NULL WHERE id = ?", member.id);
+    } else {
+      // 개인 비밀번호가 없던 예전 구성원은 이번 입장에서 새로 정한다.
+      const pinSalt = randomHex(16);
+      const pinHash = await hashSecret(pin, pinSalt);
+      await run(env, "UPDATE members SET pin_salt = ?, pin_hash = ?, pin_iterations = ?, pin_fail_count = 0, pin_locked_until = NULL WHERE id = ?",
+        pinSalt, pinHash, PBKDF2_ITERATIONS, member.id);
+      member = { ...member, pin_hash: pinHash };
+    }
     if (avoid !== null) {
       await run(env, "UPDATE members SET avoid = ?, last_active_at = ? WHERE id = ?", JSON.stringify(avoid), now, member.id);
       member = { ...member, avoid: JSON.stringify(avoid) };
@@ -911,15 +1121,19 @@ async function handleJoin(request, env) {
       await run(env, "UPDATE members SET last_active_at = ? WHERE id = ?", now, member.id);
     }
   } else {
+    const pin = parsePin(body.pin);
     const cnt = await first(env, "SELECT COUNT(*) AS c FROM members WHERE room_id = ?", room.id);
     if (cnt && cnt.c >= MAX_MEMBERS_PER_ROOM) fail(409, "이 방은 구성원이 너무 많아 더 들어갈 수 없어요.");
     const id = newId();
-    await run(env, `INSERT INTO members (id, room_id, name, name_norm, role, avoid, created_at, last_active_at)
-      VALUES (?, ?, ?, ?, 'member', ?, ?, ?)`,
-      id, room.id, name, nameNorm, JSON.stringify(avoid || []), now, now);
+    const pinSalt = randomHex(16);
+    const pinHash = await hashSecret(pin, pinSalt);
+    await run(env, `INSERT INTO members (id, room_id, name, name_norm, role, avoid, created_at, last_active_at, pin_salt, pin_hash, pin_iterations)
+      VALUES (?, ?, ?, ?, 'member', ?, ?, ?, ?, ?, ?)`,
+      id, room.id, name, nameNorm, JSON.stringify(avoid || []), now, now, pinSalt, pinHash, PBKDF2_ITERATIONS);
     member = await first(env, "SELECT * FROM members WHERE id = ?", id);
     isNew = true;
   }
+  await run(env, "UPDATE rooms SET last_active_at = ? WHERE id = ?", now, room.id);
 
   const cookie = await createSession(env, request, room.id, member.id);
   return json({ room: serializeRoom(room), me: serializeMember(member, member.id), isNew }, 200, { "set-cookie": cookie });
@@ -953,7 +1167,7 @@ async function handleState(env, auth, url) {
   const members = memberRows.map((m) => serializeMember(m, auth.memberId));
   const recipeRows = await all(env, "SELECT * FROM recipes WHERE room_id = ? ORDER BY is_seed DESC, created_at ASC", auth.roomId);
   const voteRows = await all(env, `SELECT v.recipe_id, v.member_id, m.name FROM menu_votes v
-    JOIN members m ON m.id = v.member_id WHERE v.room_id = ? ORDER BY v.created_at ASC, v.rowid ASC`, auth.roomId);
+    JOIN members m ON m.id = v.member_id WHERE v.room_id = ? AND v.week_start = ? ORDER BY v.created_at ASC, v.rowid ASC`, auth.roomId, weekStart);
   const votesByRecipe = new Map();
   for (const v of voteRows) {
     if (!votesByRecipe.has(v.recipe_id)) votesByRecipe.set(v.recipe_id, []);
@@ -988,6 +1202,7 @@ async function handleState(env, auth, url) {
 // ---------- 방/구성원 수정 ----------
 
 async function handlePatchRoom(request, env, auth) {
+  if (auth.memberRole !== "owner") fail(403, "방 설정은 방장만 바꿀 수 있어요.");
   const body = await readJson(request);
   const room = await first(env, "SELECT * FROM rooms WHERE id = ?", auth.roomId);
   if (!room) fail(404, "방을 찾을 수 없어요.");
@@ -1015,18 +1230,59 @@ async function handlePatchRoom(request, env, auth) {
   // SET 절은 코드 안의 고정 문자열만 들어간다.
   await run(env, `UPDATE rooms SET ${sets.join(", ")} WHERE id = ?`, ...args, room.id);
   const updated = await first(env, "SELECT * FROM rooms WHERE id = ?", room.id);
-
+  const passwordChanged = body.clearPassword === true || "password" in body;
+  if (passwordChanged) {
+    // 방 비밀번호를 바꾸면 다른 기기의 기존 로그인은 모두 끊는다(지금 이 기기는 유지).
+    await run(env, "DELETE FROM sessions WHERE room_id = ? AND token_hash <> ?", room.id, auth.tokenHash);
+  }
   if (newBase !== room.base_servings) {
-    const weeks = await all(env, "SELECT DISTINCT week_start FROM shopping_items WHERE room_id = ? AND source = 'auto'", room.id);
-    for (const w of weeks) await generateAutoShopping(env, updated, w.week_start);
+    const weeks = await all(env, "SELECT DISTINCT week_start FROM shopping_items WHERE room_id = ? AND (source = 'auto' OR auto_qty > 0)", room.id);
+    for (const w of weeks) await generateAutoShopping(env, updated, w.week_start, { priceRatio: newBase / room.base_servings });
   }
   return json({ room: serializeRoom(updated) });
+}
+
+async function handleDeleteRoom(request, env, auth) {
+  if (auth.memberRole !== "owner") fail(403, "방 삭제는 방장만 할 수 있어요.");
+  const body = await readJson(request);
+  const room = await first(env, "SELECT * FROM rooms WHERE id = ?", auth.roomId);
+  if (!room) fail(404, "방을 찾을 수 없어요.");
+  if (normalizeCode(body.confirmCode || "") !== room.code) {
+    fail(400, "확인용 방 코드가 맞지 않아요. 방 코드를 그대로 입력해 주세요.");
+  }
+  await run(env, "DELETE FROM rooms WHERE id = ?", room.id);
+  return json({ ok: true }, 200, { "set-cookie": clearCookieHeader() });
 }
 
 async function handlePatchMember(request, env, auth, memberId) {
   const body = await readJson(request);
   const member = await first(env, "SELECT * FROM members WHERE id = ? AND room_id = ?", memberId, auth.roomId);
   if (!member) fail(404, "구성원을 찾을 수 없어요.");
+  const isSelf = memberId === auth.memberId;
+  if (!isSelf && auth.memberRole !== "owner") fail(403, "다른 구성원의 정보는 방장만 바꿀 수 있어요.");
+  if (body.resetPin === true) {
+    if (auth.memberRole !== "owner") fail(403, "개인 비밀번호 초기화는 방장만 할 수 있어요.");
+    await run(env, "UPDATE members SET pin_salt = NULL, pin_hash = NULL, pin_iterations = NULL, pin_fail_count = 0, pin_locked_until = NULL WHERE id = ?", memberId);
+    if (!isSelf) await run(env, "DELETE FROM sessions WHERE member_id = ?", memberId);
+    const updated = await first(env, "SELECT * FROM members WHERE id = ?", memberId);
+    return json({ member: serializeMember(updated, auth.memberId), pinReset: true });
+  }
+  if ("pin" in body) {
+    if (!isSelf) fail(403, "개인 비밀번호는 본인만 바꿀 수 있어요. 방장은 초기화만 해 줄 수 있어요.");
+    if (member.pin_hash) {
+      const current = parsePin(body.currentPin);
+      const currentHash = await hashSecret(current, member.pin_salt, member.pin_iterations || PBKDF2_ITERATIONS);
+      if (!timingSafeEqual(currentHash, member.pin_hash)) fail(401, "지금 개인 비밀번호가 맞지 않아요.");
+    }
+    const pin = parsePin(body.pin);
+    const pinSalt = randomHex(16);
+    const pinHash = await hashSecret(pin, pinSalt);
+    await run(env, "UPDATE members SET pin_salt = ?, pin_hash = ?, pin_iterations = ?, pin_fail_count = 0, pin_locked_until = NULL WHERE id = ?",
+      pinSalt, pinHash, PBKDF2_ITERATIONS, memberId);
+    await run(env, "DELETE FROM sessions WHERE member_id = ? AND token_hash <> ?", memberId, auth.tokenHash);
+    const updated = await first(env, "SELECT * FROM members WHERE id = ?", memberId);
+    return json({ member: serializeMember(updated, auth.memberId), pinChanged: true });
+  }
   const sets = [];
   const args = [];
   if ("name" in body) {
@@ -1050,6 +1306,16 @@ async function handlePatchMember(request, env, auth, memberId) {
   return json({ member: serializeMember(updated, auth.memberId) });
 }
 
+async function handleDeleteMember(env, auth, memberId) {
+  if (auth.memberRole !== "owner") fail(403, "구성원 내보내기는 방장만 할 수 있어요.");
+  const member = await first(env, "SELECT * FROM members WHERE id = ? AND room_id = ?", memberId, auth.roomId);
+  if (!member) fail(404, "구성원을 찾을 수 없어요.");
+  if (member.role === "owner") fail(400, "방장은 내보낼 수 없어요.");
+  await run(env, "DELETE FROM sessions WHERE member_id = ?", memberId);
+  await run(env, "DELETE FROM members WHERE id = ? AND room_id = ?", memberId, auth.roomId);
+  return json({ ok: true });
+}
+
 // ---------- 레시피 ----------
 
 async function requireRoomRow(env, auth) {
@@ -1067,7 +1333,7 @@ async function handleListRecipes(env, auth) {
   const members = await getRoomMembers(env, auth);
   const recipeRows = await all(env, "SELECT * FROM recipes WHERE room_id = ? ORDER BY is_seed DESC, created_at ASC", auth.roomId);
   const voteRows = await all(env, `SELECT v.recipe_id, v.member_id, m.name FROM menu_votes v
-    JOIN members m ON m.id = v.member_id WHERE v.room_id = ? ORDER BY v.created_at ASC, v.rowid ASC`, auth.roomId);
+    JOIN members m ON m.id = v.member_id WHERE v.room_id = ? AND v.week_start = ? ORDER BY v.created_at ASC, v.rowid ASC`, auth.roomId, mondayOf(kstToday()));
   const votesByRecipe = new Map();
   for (const v of voteRows) {
     if (!votesByRecipe.has(v.recipe_id)) votesByRecipe.set(v.recipe_id, []);
@@ -1087,7 +1353,7 @@ async function handleCreateRecipe(request, env, auth) {
   const category = parseRecipeCategory(body.category, { useDefault: true });
   const baseServings = body.baseServings === undefined ? 4 : parseServings(body.baseServings);
   const ingredients = parseIngredientsInput(body.ingredients);
-  const steps = parseOptionalText(body.steps, 2000, "조리 순서");
+  const steps = parseMultilineText(body.steps, 2000, "조리 순서");
   const photoData = "photoData" in body ? parsePhotoData(body.photoData) : null;
 
   const cnt = await first(env, "SELECT COUNT(*) AS c FROM recipes WHERE room_id = ?", auth.roomId);
@@ -1095,6 +1361,7 @@ async function handleCreateRecipe(request, env, auth) {
   const dup = await first(env, "SELECT id FROM recipes WHERE room_id = ? AND lower(replace(title, ' ', '')) = ?",
     auth.roomId, normKey(title));
   if (dup) fail(409, "같은 이름의 메뉴가 이미 있어요.");
+  await assertPhotoQuota(env, auth.roomId, photoData ? photoData.length : 0);
 
   const id = newId();
   const now = nowIso();
@@ -1125,8 +1392,12 @@ async function handlePatchRecipe(request, env, auth, recipeId) {
   if ("category" in body) { sets.push("category = ?"); args.push(parseRecipeCategory(body.category)); }
   if ("baseServings" in body) { sets.push("base_servings = ?"); args.push(parseServings(body.baseServings)); }
   if ("ingredients" in body) { sets.push("ingredients = ?"); args.push(JSON.stringify(parseIngredientsInput(body.ingredients))); }
-  if ("steps" in body) { sets.push("steps = ?"); args.push(parseOptionalText(body.steps, 2000, "조리 순서")); }
-  if ("photoData" in body) { sets.push("photo_data = ?"); args.push(parsePhotoData(body.photoData)); }
+  if ("steps" in body) { sets.push("steps = ?"); args.push(parseMultilineText(body.steps, 2000, "조리 순서")); }
+  if ("photoData" in body) {
+    const photoData = parsePhotoData(body.photoData);
+    await assertPhotoQuota(env, auth.roomId, photoData ? photoData.length : 0, row.photo_data ? row.photo_data.length : 0);
+    sets.push("photo_data = ?"); args.push(photoData);
+  }
   if (!sets.length) fail(400, "바꿀 내용이 없어요.");
   sets.push("updated_at = ?"); args.push(nowIso());
   await run(env, `UPDATE recipes SET ${sets.join(", ")} WHERE id = ? AND room_id = ?`, ...args, recipeId, auth.roomId);
@@ -1139,6 +1410,9 @@ async function handlePatchRecipe(request, env, auth, recipeId) {
 async function handleDeleteRecipe(env, auth, recipeId) {
   const row = await first(env, "SELECT * FROM recipes WHERE id = ? AND room_id = ?", recipeId, auth.roomId);
   if (!row) fail(404, "레시피를 찾을 수 없어요.");
+  if (auth.memberRole !== "owner" && row.created_by !== auth.memberId) {
+    fail(403, "레시피 삭제는 만든 사람이나 방장만 할 수 있어요.");
+  }
   const planCnt = await first(env, "SELECT COUNT(*) AS c FROM meal_plans WHERE room_id = ? AND recipe_id = ?", auth.roomId, recipeId);
   const voteCnt = await first(env, "SELECT COUNT(*) AS c FROM menu_votes WHERE room_id = ? AND recipe_id = ?", auth.roomId, recipeId);
   await run(env, "DELETE FROM menu_votes WHERE room_id = ? AND recipe_id = ?", auth.roomId, recipeId);
@@ -1228,6 +1502,7 @@ async function handleImportSharedRecipe(env, auth, sourceId) {
     }
   }
 
+  await assertPhotoQuota(env, auth.roomId, src.photo_data ? src.photo_data.length : 0);
   const id = newId();
   const now = nowIso();
   await run(env, `INSERT INTO recipes (id, room_id, title, description, category, base_servings, ingredients, steps, is_seed,
@@ -1242,15 +1517,31 @@ async function handleImportSharedRecipe(env, auth, sourceId) {
 }
 
 async function requireSharedRecipe(env, recipeId) {
-  const row = await first(env, "SELECT id FROM recipes WHERE id = ? AND is_shared = 1", recipeId);
+  const row = await first(env, "SELECT id, room_id, photo_data FROM recipes WHERE id = ? AND is_shared = 1", recipeId);
   if (!row) fail(404, "공유된 레시피를 찾을 수 없어요.");
   return row;
 }
+async function handleRecipePhoto(env, auth, recipeId) {
+  const row = await first(env, "SELECT photo_data FROM recipes WHERE id = ? AND room_id = ?", recipeId, auth.roomId);
+  if (!row || !row.photo_data) fail(404, "사진을 찾을 수 없어요.");
+  return json({ photoData: row.photo_data });
+}
+async function handleSharedRecipePhoto(env, recipeId) {
+  const row = await requireSharedRecipe(env, recipeId);
+  if (!row.photo_data) fail(404, "사진을 찾을 수 없어요.");
+  return json({ photoData: row.photo_data });
+}
+async function handleSharedCommentPhoto(env, recipeId, commentId) {
+  await requireSharedRecipe(env, recipeId);
+  const row = await first(env, "SELECT photo_data FROM recipe_comments WHERE id = ? AND recipe_id = ?", commentId, recipeId);
+  if (!row || !row.photo_data) fail(404, "사진을 찾을 수 없어요.");
+  return json({ photoData: row.photo_data });
+}
 
 async function handleListSharedComments(env, auth, recipeId) {
-  await requireSharedRecipe(env, recipeId);
+  const recipe = await requireSharedRecipe(env, recipeId);
   const rows = await all(env, "SELECT * FROM recipe_comments WHERE recipe_id = ? ORDER BY created_at ASC, rowid ASC", recipeId);
-  const comments = rows.map((c) => serializeComment(c, auth));
+  const comments = rows.map((c) => serializeComment(c, auth, recipe.room_id));
   return json({ recipeId, count: comments.length, comments });
 }
 
@@ -1261,7 +1552,9 @@ async function handleCreateSharedComment(request, env, auth, recipeId) {
   if (!content) fail(400, "댓글 내용을 입력해 주세요.");
   if (charLen(content) > MAX_COMMENT_LENGTH) fail(400, `댓글은 ${MAX_COMMENT_LENGTH}자 이내로 입력해 주세요.`);
   const photoData = "photoData" in body ? parsePhotoData(body.photoData) : null;
-  await requireSharedRecipe(env, recipeId);
+  await checkRateLimit(env, `comment|member|${auth.memberId}`, RATE_LIMITS.comment);
+  await assertPhotoQuota(env, auth.roomId, photoData ? photoData.length : 0);
+  const recipe = await requireSharedRecipe(env, recipeId);
   const cnt = await first(env, "SELECT COUNT(*) AS c FROM recipe_comments WHERE recipe_id = ?", recipeId);
   if (cnt && cnt.c >= MAX_COMMENTS_PER_RECIPE) fail(409, "댓글이 너무 많아요. 새 댓글을 더 달 수 없어요.");
   const room = await first(env, "SELECT name FROM rooms WHERE id = ?", auth.roomId);
@@ -1272,15 +1565,17 @@ async function handleCreateSharedComment(request, env, auth, recipeId) {
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     id, recipeId, auth.roomId, room.name, auth.memberId, auth.memberName, content, photoData, now);
   const row = await first(env, "SELECT * FROM recipe_comments WHERE id = ?", id);
-  return json({ comment: serializeComment(row, auth) }, 201);
+  return json({ comment: serializeComment(row, auth, recipe.room_id) }, 201);
 }
 
 async function handleDeleteSharedComment(env, auth, recipeId, commentId) {
-  await requireSharedRecipe(env, recipeId);
+  const recipe = await requireSharedRecipe(env, recipeId);
   const row = await first(env, "SELECT * FROM recipe_comments WHERE id = ? AND recipe_id = ?", commentId, recipeId);
   if (!row) fail(404, "댓글을 찾을 수 없어요.");
-  if (row.room_id !== auth.roomId || row.author_member_id !== auth.memberId) {
-    fail(403, "내가 쓴 댓글만 삭제할 수 있어요.");
+  const isAuthor = row.room_id === auth.roomId && row.author_member_id === auth.memberId;
+  const isRecipeOwnerRoom = recipe.room_id === auth.roomId;
+  if (!isAuthor && !isRecipeOwnerRoom) {
+    fail(403, "댓글 삭제는 쓴 사람이나 레시피 주인 방만 할 수 있어요.");
   }
   await run(env, "DELETE FROM recipe_comments WHERE id = ? AND recipe_id = ?", commentId, recipeId);
   return json({ ok: true, id: commentId });
@@ -1292,21 +1587,22 @@ async function handleVote(request, env, auth, recipeId) {
   const body = await readJson(request);
   const recipe = await first(env, "SELECT id FROM recipes WHERE id = ? AND room_id = ?", recipeId, auth.roomId);
   if (!recipe) fail(404, "메뉴를 찾을 수 없어요.");
-  const existing = await first(env, "SELECT id FROM menu_votes WHERE recipe_id = ? AND member_id = ?", recipeId, auth.memberId);
+  const weekStart = resolveWeek(body.weekStart || null);
+  const existing = await first(env, "SELECT id FROM menu_votes WHERE recipe_id = ? AND member_id = ? AND week_start = ?", recipeId, auth.memberId, weekStart);
   let voted;
   if (body.voted === true) voted = true;
   else if (body.voted === false) voted = false;
   else voted = !existing;
 
   if (voted && !existing) {
-    await run(env, "INSERT INTO menu_votes (id, room_id, recipe_id, member_id, created_at) VALUES (?, ?, ?, ?, ?)",
-      newId(), auth.roomId, recipeId, auth.memberId, nowIso());
+    await run(env, "INSERT INTO menu_votes (id, room_id, recipe_id, member_id, week_start, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+      newId(), auth.roomId, recipeId, auth.memberId, weekStart, nowIso());
   } else if (!voted && existing) {
     await run(env, "DELETE FROM menu_votes WHERE id = ?", existing.id);
   }
-  const cnt = await first(env, "SELECT COUNT(*) AS c FROM menu_votes WHERE recipe_id = ?", recipeId);
-  const mine = await first(env, "SELECT id FROM menu_votes WHERE recipe_id = ? AND member_id = ?", recipeId, auth.memberId);
-  return json({ recipeId, votedByMe: !!mine, count: cnt ? cnt.c : 0 });
+  const cnt = await first(env, "SELECT COUNT(*) AS c FROM menu_votes WHERE recipe_id = ? AND week_start = ?", recipeId, weekStart);
+  const mine = await first(env, "SELECT id FROM menu_votes WHERE recipe_id = ? AND member_id = ? AND week_start = ?", recipeId, auth.memberId, weekStart);
+  return json({ recipeId, weekStart, votedByMe: !!mine, count: cnt ? cnt.c : 0 });
 }
 
 // ---------- 주간 식단 ----------
@@ -1338,9 +1634,26 @@ async function handleDeleteMealPlan(env, auth, planId) {
   return json({ ok: true });
 }
 
+async function handleCopyPreviousWeek(request, env, auth) {
+  const body = await readJson(request);
+  const weekStart = resolveWeek(body.weekStart || null);
+  const prevWeek = addDays(weekStart, -7);
+  const prev = await all(env, "SELECT * FROM meal_plans WHERE room_id = ? AND week_start = ? ORDER BY day_of_week, slot, created_at", auth.roomId, prevWeek);
+  let copied = 0, skipped = 0;
+  for (const plan of prev) {
+    const existing = await first(env, `SELECT id FROM meal_plans WHERE room_id = ? AND week_start = ? AND day_of_week = ? AND slot = ? AND recipe_id = ?`,
+      auth.roomId, weekStart, plan.day_of_week, plan.slot, plan.recipe_id);
+    if (existing) { skipped++; continue; }
+    await run(env, `INSERT INTO meal_plans (id, room_id, week_start, day_of_week, slot, recipe_id, created_by, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, newId(), auth.roomId, weekStart, plan.day_of_week, plan.slot, plan.recipe_id, auth.memberId, nowIso());
+    copied++;
+  }
+  return json({ weekStart, previousWeekStart: prevWeek, copied, skipped });
+}
+
 // ---------- 장보기 ----------
 
-async function generateAutoShopping(env, room, weekStart) {
+async function generateAutoShopping(env, room, weekStart, { priceRatio = 1 } = {}) {
   const plans = await all(env, `SELECT p.recipe_id, r.title, r.base_servings, r.ingredients
     FROM meal_plans p JOIN recipes r ON r.id = p.recipe_id
     WHERE p.room_id = ? AND p.week_start = ?`, room.id, weekStart);
@@ -1350,23 +1663,27 @@ async function generateAutoShopping(env, room, weekStart) {
     const factor = roomBase / p.base_servings;
     for (const ing of parseJsonArray(p.ingredients)) {
       if (!ing || typeof ing.name !== "string") continue;
-      const name = normalizeDisplayText(ing.name);
-      const nameNorm = normKey(name);
-      if (!nameNorm || nameNorm === "물" || nameNorm === "얼음") continue;
-      const unit = normalizeDisplayText(typeof ing.unit === "string" ? ing.unit : "");
-      const qty = roundNice(Number(ing.qty) * factor);
-      if (!(qty > 0)) continue;
+      const rawNorm = normKey(ing.name);
+      if (!rawNorm || rawNorm === "물" || rawNorm === "얼음") continue;
+      const { name, nameNorm } = canonicalIngredient(ing.name);
+      const { unit, factor: unitFactor } = canonicalUnit(typeof ing.unit === "string" ? ing.unit : "");
+      // 끼니마다 반올림하지 않고 정확한 양을 합친 뒤 마지막에 한 번만 반올림한다.
+      const qtyExact = Number(ing.qty) * factor * unitFactor;
+      if (!(qtyExact > 0)) continue;
       const key = `${nameNorm}|${normKey(unit)}`;
-      if (!agg.has(key)) agg.set(key, { name, nameNorm, unit, qty: 0 });
-      agg.get(key).qty += qty;
+      if (!agg.has(key)) agg.set(key, { name, nameNorm, unit, qtyExact: 0 });
+      agg.get(key).qtyExact += qtyExact;
     }
   }
-  for (const a of agg.values()) a.qty = roundQty(a.qty);
+  for (const a of agg.values()) a.qty = roundShoppingQty(a.qtyExact);
 
   const existing = await all(env, "SELECT * FROM shopping_items WHERE room_id = ? AND week_start = ?", room.id, weekStart);
   const autoByKey = new Map();
+  const manualByKey = new Map();
   for (const row of existing) {
-    if (row.source === "auto") autoByKey.set(`${row.name_norm}|${normKey(row.unit)}`, row);
+    const key = shoppingKeyOf(row.name, row.unit);
+    if (row.source === "auto") { if (!autoByKey.has(key)) autoByKey.set(key, row); }
+    else if (!manualByKey.has(key)) manualByKey.set(key, row);
   }
   const latestByNorm = await getLatestHistoryMap(env, room.id);
   const storeRows = await all(env, "SELECT id, name, name_norm FROM stores WHERE room_id = ?", room.id);
@@ -1378,36 +1695,70 @@ async function generateAutoShopping(env, room, weekStart) {
     if (hist.store_name) return storeByNormName.get(normKey(hist.store_name)) || null;
     return null;
   };
+  const adjustedEst = (prev, hist) => {
+    if (prev && prev.estimated_price != null) {
+      // 기준 인분이 바뀌면 자동 항목 예상 가격도 같은 비율로 조정한다.
+      return priceRatio !== 1 ? Math.round(prev.estimated_price * priceRatio) : prev.estimated_price;
+    }
+    return hist ? hist.price : null;
+  };
 
   const now = nowIso();
   let added = 0, updated = 0, removed = 0;
   const keptKeys = new Set();
+  const handledIds = new Set();
   for (const [key, a] of agg) {
     keptKeys.add(key);
+    const manual = manualByKey.get(key);
     const prev = autoByKey.get(key);
-    if (prev) {
+    if (manual && (!prev || manual.id !== prev.id)) {
+      // 수동 항목과 같은 재료·단위면 한 줄로 합친다. 수동분(manual_qty)은 따로 기억해
+      // 식단에서 재료가 빠지면 수동분만 남긴다.
+      const manualUnit = canonicalUnit(manual.unit);
+      let manualBase = manual.manual_qty;
+      if (manualBase === null || manualBase === undefined) {
+        manualBase = manual.qty === null || manual.qty === undefined
+          ? 0 : Math.max(0, manual.qty * manualUnit.factor - (manual.auto_qty || 0));
+      }
+      const totalQty = roundShoppingQty(manualBase + a.qtyExact);
+      await run(env, `UPDATE shopping_items SET name = ?, name_norm = ?, qty = ?, unit = ?, manual_qty = ?, auto_qty = ?, updated_at = ? WHERE id = ?`,
+        a.name, a.nameNorm, totalQty, a.unit, Math.round(manualBase * 100) / 100, a.qty, now, manual.id);
+      handledIds.add(manual.id);
+      if (prev && prev.id !== manual.id) { await run(env, "DELETE FROM shopping_items WHERE id = ?", prev.id); handledIds.add(prev.id); }
+      updated++;
+    } else if (prev) {
       const hist = prev.estimated_price == null ? latestByNorm.get(a.nameNorm) : null;
-      const est = prev.estimated_price != null ? prev.estimated_price : (hist ? hist.price : null);
+      const est = adjustedEst(prev, hist);
       let storeId = prev.store_id;
       if (!storeId) { const st = storeForHistory(hist || latestByNorm.get(a.nameNorm)); if (st) storeId = st.id; }
-      await run(env, "UPDATE shopping_items SET name = ?, qty = ?, estimated_price = ?, store_id = ?, updated_at = ? WHERE id = ?",
-        a.name, a.qty, est, storeId, now, prev.id);
+      await run(env, "UPDATE shopping_items SET name = ?, name_norm = ?, qty = ?, unit = ?, estimated_price = ?, store_id = ?, auto_qty = ?, manual_qty = NULL, updated_at = ? WHERE id = ?",
+        a.name, a.nameNorm, a.qty, a.unit, est, storeId, a.qty, now, prev.id);
+      handledIds.add(prev.id);
       updated++;
     } else {
       const hist = latestByNorm.get(a.nameNorm);
       const st = storeForHistory(hist);
       await run(env, `INSERT INTO shopping_items (id, room_id, week_start, name, name_norm, qty, unit, category, unit_note,
-        estimated_price, purchased_price, status, source, store_id, created_by, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, NULL, 'todo', 'auto', ?, NULL, ?, ?)`,
+        estimated_price, purchased_price, status, source, store_id, created_by, created_at, updated_at, auto_qty)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, NULL, 'todo', 'auto', ?, NULL, ?, ?, ?)`,
         newId(), room.id, weekStart, a.name, a.nameNorm, a.qty, a.unit, classifyCategory(a.name),
-        hist ? hist.price : null, st ? st.id : null, now, now);
+        hist ? hist.price : null, st ? st.id : null, now, now, a.qty);
       added++;
     }
   }
   for (const [key, row] of autoByKey) {
-    if (!keptKeys.has(key)) {
+    if (!keptKeys.has(key) && !handledIds.has(row.id)) {
       await run(env, "DELETE FROM shopping_items WHERE id = ?", row.id);
       removed++;
+    }
+  }
+  // 합쳐졌던 수동 항목에서 자동분이 빠지면 수동분만 남긴다.
+  for (const [key, row] of manualByKey) {
+    if (keptKeys.has(key) || handledIds.has(row.id)) continue;
+    if (row.auto_qty) {
+      const manualBase = row.manual_qty ?? Math.max(0, (row.qty || 0) - row.auto_qty);
+      await run(env, "UPDATE shopping_items SET qty = ?, auto_qty = 0, updated_at = ? WHERE id = ?",
+        manualBase > 0 ? roundShoppingQty(manualBase) : null, now, row.id);
     }
   }
   return {
@@ -1448,9 +1799,28 @@ async function handleCreateShoppingItem(request, env, auth) {
     if (!store) fail(400, "선택한 단골 가게를 찾을 수 없어요.");
     storeId = store.id;
   }
-  const dup = await first(env, `SELECT id FROM shopping_items WHERE room_id = ? AND week_start = ? AND name_norm = ? AND lower(unit) = ?`,
-    auth.roomId, weekStart, nameNorm, unit.toLowerCase());
-  if (dup) fail(409, "이미 장보기 목록에 있는 항목이에요.");
+  const existingItems = await all(env, "SELECT * FROM shopping_items WHERE room_id = ? AND week_start = ?", auth.roomId, weekStart);
+  const dupKey = shoppingKeyOf(name, unit);
+  const dup = existingItems.find((row) => shoppingKeyOf(row.name, row.unit) === dupKey) || null;
+  if (dup && dup.source !== "auto") fail(409, "이미 장보기 목록에 있는 항목이에요.");
+  if (dup && dup.source === "auto") {
+    // 자동 합산 항목과 같은 재료·단위의 수동 항목은 한 줄로 합친다.
+    const { unit: canonUnit, factor: unitFactor } = canonicalUnit(unit);
+    const manualAdd = qty === null ? 0 : qty * unitFactor;
+    const manualBase = (dup.manual_qty || 0) + manualAdd;
+    const autoQty = dup.auto_qty ?? dup.qty ?? 0;
+    const totalQty = roundShoppingQty(manualBase + autoQty);
+    const now2 = nowIso();
+    await run(env, `UPDATE shopping_items SET qty = ?, unit = ?, source = 'manual', manual_qty = ?, auto_qty = ?,
+      unit_note = CASE WHEN ? <> '' THEN ? ELSE unit_note END,
+      estimated_price = COALESCE(?, estimated_price), updated_at = ? WHERE id = ?`,
+      totalQty, canonUnit, Math.round(manualBase * 100) / 100, autoQty, unitNote, unitNote, estimatedPrice, now2, dup.id);
+    const merged = await first(env, "SELECT * FROM shopping_items WHERE id = ?", dup.id);
+    const latestByNorm2 = await getLatestHistoryMap(env, auth.roomId);
+    const storeRows2 = await all(env, "SELECT * FROM stores WHERE room_id = ?", auth.roomId);
+    const storeById2 = new Map(storeRows2.map((row) => [row.id, serializeStore(row)]));
+    return json({ item: serializeItem(merged, latestByNorm2.get(merged.name_norm), storeById2), merged: true }, 200);
+  }
 
   const latestByNorm = await getLatestHistoryMap(env, auth.roomId);
   const hist = latestByNorm.get(nameNorm);
@@ -1517,6 +1887,11 @@ async function handlePatchShoppingItem(request, env, auth, itemId) {
   await run(env, `UPDATE shopping_items SET name = ?, name_norm = ?, qty = ?, unit = ?, category = ?, unit_note = ?,
     estimated_price = ?, purchased_price = ?, status = ?, store_id = ?, updated_at = ? WHERE id = ? AND room_id = ?`,
     name, nameNorm, qty, unit, category, unitNote, est, purchased, status, storeId, now, itemId, auth.roomId);
+  if ("qty" in body && item.source === "manual") {
+    // 합쳐진 항목의 수량을 직접 고치면 그 값을 새 총량으로 보고 수동분을 다시 잡는다.
+    const manualBase = qty === null ? 0 : Math.max(0, qty * canonicalUnit(unit).factor - (item.auto_qty || 0));
+    await run(env, "UPDATE shopping_items SET manual_qty = ? WHERE id = ?", Math.round(manualBase * 100) / 100, itemId);
+  }
 
   // 구매 완료로 바뀌거나 구매 가격을 새로 저장하면 price_history 에 남긴다.
   let historyRecorded = false;
@@ -1526,17 +1901,19 @@ async function handlePatchShoppingItem(request, env, auth, itemId) {
     storeName = s ? s.name : "";
   }
   const transitionToBought = status === "bought" && item.status !== "bought";
-  const purchasedProvided = "purchasedPrice" in body && purchased !== null && purchased > 0;
+  // 가격 이력은 실제 구매가만 기록한다. 예상가만 넣고 구매 완료를 눌러도 기록하지 않고,
+  // 같은 구매가를 다시 저장해도 중복 기록하지 않는다.
   let recordPrice = null;
-  if (status === "bought") {
-    if (purchasedProvided) recordPrice = purchased;
-    else if (transitionToBought) recordPrice = purchased ?? est;
+  if (status === "bought" && purchased !== null && purchased > 0) {
+    if (transitionToBought || ("purchasedPrice" in body && item.purchased_price !== purchased)) {
+      recordPrice = purchased;
+    }
   }
   if (recordPrice !== null && recordPrice > 0) {
     const qLabel = unitNote || (qty !== null && qty !== undefined ? `${fmtQty(qty)}${unit}` : "");
-    await run(env, `INSERT INTO price_history (id, room_id, item_name, item_name_norm, store_id, store_name, price, quantity_label, recorded_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      newId(), auth.roomId, name, nameNorm, storeId, storeName, recordPrice, qLabel, now);
+    await run(env, `INSERT INTO price_history (id, room_id, item_name, item_name_norm, store_id, store_name, price, quantity_label, recorded_at, shopping_item_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      newId(), auth.roomId, name, nameNorm, storeId, storeName, recordPrice, qLabel, now, itemId);
     historyRecorded = true;
     // 방마다 최근 기록 1000개만 남긴다.
     await run(env, `DELETE FROM price_history WHERE room_id = ? AND id NOT IN (
@@ -1724,15 +2101,15 @@ async function handleNearbyStores(env, auth, url) {
 
 // ---------- 라우터 ----------
 
-export async function handleApi(request, env) {
+export async function handleApi(request, env, ctx) {
   const url = new URL(request.url);
   const path = url.pathname.replace(/^\/api\/?/, "").replace(/\/+$/, "");
   const method = request.method.toUpperCase();
 
   try {
     if (path === "health" && method === "GET") return json({ ok: true });
-    if (path === "room-preview" && method === "GET") return await handleRoomPreview(env, url);
-    if (path === "rooms" && method === "POST") return await handleCreateRoom(request, env);
+    if (path === "room-preview" && method === "GET") return await handleRoomPreview(request, env, url);
+    if (path === "rooms" && method === "POST") return await handleCreateRoom(request, env, ctx);
     if (path === "join" && method === "POST") return await handleJoin(request, env);
     if (path === "logout" && method === "POST") return await handleLogout(request, env);
 
@@ -1742,10 +2119,14 @@ export async function handleApi(request, env) {
 
     if (path === "state" && method === "GET") return await handleState(env, auth, url);
     if (path === "room" && method === "PATCH") return await handlePatchRoom(request, env, auth);
+    if (path === "room" && method === "DELETE") return await handleDeleteRoom(request, env, auth);
 
     let m;
     if ((m = path.match(/^members\/([0-9a-f]{32})$/)) && method === "PATCH") {
       return await handlePatchMember(request, env, auth, m[1]);
+    }
+    if ((m = path.match(/^members\/([0-9a-f]{32})$/)) && method === "DELETE") {
+      return await handleDeleteMember(env, auth, m[1]);
     }
 
     if (path === "recipes" && method === "GET") return await handleListRecipes(env, auth);
@@ -1759,11 +2140,20 @@ export async function handleApi(request, env) {
     if ((m = path.match(/^recipes\/([0-9a-f]{32})\/vote$/)) && method === "POST") {
       return await handleVote(request, env, auth, m[1]);
     }
+    if ((m = path.match(/^recipes\/([0-9a-f]{32})\/photo$/)) && method === "GET") {
+      return await handleRecipePhoto(env, auth, m[1]);
+    }
     if ((m = path.match(/^recipes\/([0-9a-f]{32})\/share$/)) && method === "POST") {
       return await handleToggleShareRecipe(request, env, auth, m[1]);
     }
 
     if (path === "shared-recipes" && method === "GET") return await handleListSharedRecipes(env, auth, url);
+    if ((m = path.match(/^shared-recipes\/([0-9a-f]{32})\/photo$/)) && method === "GET") {
+      return await handleSharedRecipePhoto(env, m[1]);
+    }
+    if ((m = path.match(/^shared-recipes\/([0-9a-f]{32})\/comments\/([0-9a-f]{32})\/photo$/)) && method === "GET") {
+      return await handleSharedCommentPhoto(env, m[1], m[2]);
+    }
     if ((m = path.match(/^shared-recipes\/([0-9a-f]{32})\/import$/)) && method === "POST") {
       return await handleImportSharedRecipe(env, auth, m[1]);
     }
@@ -1778,6 +2168,7 @@ export async function handleApi(request, env) {
     }
 
     if (path === "meal-plans" && method === "POST") return await handleAddMealPlan(request, env, auth);
+    if (path === "meal-plans/copy-previous-week" && method === "POST") return await handleCopyPreviousWeek(request, env, auth);
     if ((m = path.match(/^meal-plans\/([0-9a-f]{32})$/)) && method === "DELETE") {
       return await handleDeleteMealPlan(env, auth, m[1]);
     }
@@ -1812,5 +2203,5 @@ export async function handleApi(request, env) {
 }
 
 export async function onRequest(context) {
-  return handleApi(context.request, context.env);
+  return handleApi(context.request, context.env, context);
 }

@@ -8,6 +8,12 @@
 <title>우리집 식탁 — 가족 식단·장보기</title>
 <meta name="description" content="다자녀 가족을 위한 주간 식단 투표, 인분 환산, 장보기 목록과 단골 마트·시장 안내">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%232f6b4f'/%3E%3Ctext x='50' y='68' font-size='54' text-anchor='middle' fill='%23fff7e8'%3E%F0%9F%8D%B1%3C/text%3E%3C/svg%3E">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icon.svg">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="우리집 식탁">
 <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
@@ -29,33 +35,44 @@
       <div class="hero-features" aria-hidden="true">
         <span>🍱 식단·투표</span><span>📖 인분 환산</span><span>🛒 장보기·가격</span><span>🏪 단골 마트</span>
       </div>
+      <div class="conversion-example" aria-label="인분 환산 예시">
+        <strong>4인분 레시피를 9인분으로 바꾸면?</strong>
+        <span>제육볶음 돼지고기 600g → <b>1,350g</b></span>
+        <span>양파 1개 → <b>약 2.5개</b></span>
+        <span>고추장 2큰술 → <b>4.5큰술</b></span>
+        <small>재료마다 우리 집 인분으로 자동 환산해 드려요.</small>
+      </div>
     </div>
 
     <div class="card">
       <div class="tabs" role="tablist" aria-label="입장 방식">
-        <button id="auth-tab-join" class="tab active" type="button" role="tab" aria-selected="true" data-action="auth-tab" data-tab="join">방 들어가기</button>
-        <button id="auth-tab-create" class="tab" type="button" role="tab" aria-selected="false" data-action="auth-tab" data-tab="create">새 방 만들기</button>
+        <button id="auth-tab-join" class="tab" type="button" role="tab" aria-selected="false" data-action="auth-tab" data-tab="join">방 들어가기</button>
+        <button id="auth-tab-create" class="tab active" type="button" role="tab" aria-selected="true" data-action="auth-tab" data-tab="create">새 방 만들기</button>
       </div>
 
-      <form id="join-form" novalidate>
+      <form id="join-form" class="hidden" novalidate>
         <label for="join-code">방 코드 (6자리)</label>
         <input id="join-code" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="10"
           placeholder="예: ABC234" required>
         <div id="room-preview" class="room-preview hidden" aria-live="polite"></div>
         <label for="join-name">내 이름</label>
-        <input id="join-name" autocomplete="name" maxlength="20" placeholder="예: 상수, 미영, 예현" required>
+        <input id="join-name" autocomplete="name" maxlength="20" placeholder="예: 상수, 미영" required>
         <div id="join-pass-wrap" class="hidden">
           <label for="join-password">방 비밀번호</label>
           <input id="join-password" type="password" autocomplete="current-password" maxlength="30" placeholder="방 비밀번호">
         </div>
+        <label for="join-pin">내 개인 비밀번호 (숫자 4자리)</label>
+        <input id="join-pin" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="off" placeholder="예: 1234" required>
+        <p class="hint">처음 들어갈 때 정하고, 다음에 들어갈 때도 같은 번호를 입력해 주세요. 잊어버리면 방장에게 초기화를 요청해 주세요.</p>
         <label for="join-avoid">못 먹는 재료·알레르기 (선택)</label>
-        <input id="join-avoid" maxlength="200" placeholder="쉼표로 구분 — 예: 땅콩, 새우, 오이">
+        <input id="join-avoid" maxlength="200" placeholder="예: 땅콩, 새우, 오이">
         <p class="hint">처음 들어가는 이름이면 새 구성원으로 등록되고, 이미 있는 이름이면 그 구성원으로 들어갑니다.
         못 먹는 재료가 든 메뉴에는 ⚠ 주의 표시가 붙어요.</p>
+        <p class="hint allergy-note">알레르기 주의 표시는 보조용이에요. 심각한 알레르기가 있으면 재료와 조리 과정을 직접 확인해 주세요.</p>
         <button class="primary-btn" type="submit">들어가기</button>
       </form>
 
-      <form id="create-form" class="hidden" novalidate>
+      <form id="create-form" novalidate>
         <label for="create-room-name">방 이름</label>
         <input id="create-room-name" maxlength="40" placeholder="예: 우리집 식탁" required>
 
@@ -80,15 +97,50 @@
         <h3 class="form-subtitle">만드는 사람</h3>
         <label for="create-name">내 이름</label>
         <input id="create-name" autocomplete="name" maxlength="20" placeholder="예: 상수" required>
+        <label for="create-pin">내 개인 비밀번호 (숫자 4자리)</label>
+        <input id="create-pin" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="new-password" placeholder="예: 1234" required>
+        <p class="hint">다음에 들어갈 때도 같은 번호를 입력해 주세요. 잊어버리면 방장에게 초기화를 요청해 주세요.</p>
         <label for="create-avoid">못 먹는 재료·알레르기 (선택)</label>
-        <input id="create-avoid" maxlength="200" placeholder="쉼표로 구분 — 예: 땅콩, 새우">
+        <input id="create-avoid" maxlength="200" placeholder="예: 땅콩, 새우">
+        <p class="hint allergy-note">알레르기 주의 표시는 보조용이에요. 심각한 알레르기가 있으면 재료와 조리 과정을 직접 확인해 주세요.</p>
 
         <label for="create-password">방 비밀번호 (선택)</label>
-        <input id="create-password" type="password" autocomplete="new-password" maxlength="30" placeholder="4자 이상 — 비워 두면 없음">
-        <p class="hint">방 코드를 아는 가족이면 들어올 수 있어요. 비밀번호를 정하면 방 코드와 함께 입력해야 들어옵니다.</p>
+        <input id="create-password" type="password" autocomplete="new-password" maxlength="30" placeholder="비워 두면 없음">
+        <p class="hint">방 코드를 아는 가족이면 들어올 수 있어요. 비밀번호를 정하려면 4자 이상으로 정해 주세요. 정하면 방 코드와 함께 입력해야 들어옵니다.</p>
         <button class="primary-btn" type="submit">방 만들기</button>
       </form>
     </div>
+    <section class="card sample-card" aria-label="샘플 레시피 미리보기">
+      <h2 class="card-title">가입 없이 먼저 구경하기</h2>
+      <p class="hint">아래는 실제 방 데이터가 아닌 예시(샘플) 레시피예요. 4인분 재료를 9인분으로 환산한 모습입니다.</p>
+      <div class="sample-grid">
+        <article class="sample-recipe">
+          <h3>제육볶음 <span class="badge badge-servings">4인분 → 9인분</span></h3>
+          <ul>
+            <li><span>돼지고기</span><span>600g → <b>1,350g</b></span></li>
+            <li><span>양파</span><span>1개 → <b>약 2.5개</b></span></li>
+            <li><span>고추장</span><span>2큰술 → <b>4.5큰술</b></span></li>
+          </ul>
+        </article>
+        <article class="sample-recipe">
+          <h3>된장찌개 <span class="badge badge-servings">4인분 → 9인분</span></h3>
+          <ul>
+            <li><span>된장</span><span>3큰술 → <b>약 7큰술</b></span></li>
+            <li><span>두부</span><span>1모 → <b>2.5모</b></span></li>
+            <li><span>애호박</span><span>0.5개 → <b>1개</b></span></li>
+          </ul>
+        </article>
+        <article class="sample-recipe">
+          <h3>계란말이 <span class="badge badge-servings">4인분 → 9인분</span></h3>
+          <ul>
+            <li><span>계란</span><span>6개 → <b>14개</b></span></li>
+            <li><span>당근</span><span>0.3개 → <b>약 0.7개</b></span></li>
+            <li><span>대파</span><span>1대 → <b>2.5대</b></span></li>
+          </ul>
+        </article>
+      </div>
+      <p class="hint">방을 만들면 우리 가족 인분·못 먹는 재료에 맞춰 자동으로 바꿔 드려요. 홈 화면에 설치해 두면 앱처럼 바로 열 수 있어요.</p>
+    </section>
     <p class="copyright">가족끼리 쓰는 작은 식탁 보드 · 이메일·전화번호는 받지 않습니다.</p>
   </section>
 

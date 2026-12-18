@@ -86,6 +86,9 @@ async function newEnv(t, extra = {}) {
 }
 
 async function call(env, method, pathName, { body, rawBody, cookie, headers = {} } = {}) {
+  if (body && (pathName === "/api/rooms" || pathName === "/api/join") && !("pin" in body)) {
+    body = { ...body, pin: "1234" };
+  }
   const res = await handleApi(new Request(`https://example.test${pathName}`, {
     method,
     headers: {
@@ -152,7 +155,7 @@ test("방 생성: 6자리 코드, 기본 레시피 9종, 9인분 환산, 로그�
 
   const preview = await call(env, "GET", `/api/room-preview?code=${room.code.toLowerCase()}`);
   assert.equal(preview.status, 200);
-  assert.equal(preview.data.name, "우리집 식탁");
+  assert.equal(preview.data.name, undefined); // 미리보기에서는 방 이름을 알려 주지 않는다
   assert.equal(preview.data.memberCount, 1);
   assert.equal(preview.data.hasPassword, false);
 
@@ -365,7 +368,7 @@ test("메뉴 투표: 하트 토글, 중복 방지, 취소", async (t) => {
   const join = await call(env, "POST", "/api/join", { body: { code: created.data.room.code, name: "미영" } });
 
   const v1 = await call(env, "POST", `/api/recipes/${recipe.id}/vote`, { cookie, body: {} });
-  assert.deepEqual(v1.data, { recipeId: recipe.id, votedByMe: true, count: 1 });
+  assert.equal(v1.data.recipeId, recipe.id); assert.equal(v1.data.votedByMe, true); assert.equal(v1.data.count, 1); assert.ok(v1.data.weekStart);
 
   // 같은 사람이 다시 눌러도 한 표
   const v2 = await call(env, "POST", `/api/recipes/${recipe.id}/vote`, { cookie, body: { voted: true } });
@@ -472,14 +475,14 @@ test("장보기 자동 합산: 같은 재료+단위 합치기, 상태 유지, �
   assert.equal(byName.get("돼지고기 앞다리살").unit, "g");
   assert.equal(byName.get("돼지고기 앞다리살").source, "auto");
   assert.equal(byName.get("돼지고기 앞다리살").category, "meat_egg");
-  // 양파: 2.5×2 + 2.5 = 7.5개 / 대파: 4.5×2 + 2.5 = 11.5대
-  assert.equal(byName.get("양파").qty, 7.5);
+  // 양파: 정확히 2.25×2 + 2.25 = 6.75 → 한 번만 반올림해 7개 / 대파: 4.5×2 + 2.25 = 11.25 → 11.5대
+  assert.equal(byName.get("양파").qty, 7);
   assert.equal(byName.get("양파").category, "produce");
   assert.equal(byName.get("대파").qty, 11.5);
   assert.equal(byName.get("두부").qty, 2.5);
   assert.equal(byName.get("두부").category, "processed");
-  assert.equal(byName.get("잘 익은 김치").qty, 900);
-  assert.equal(byName.get("잘 익은 김치").category, "produce");
+  assert.equal(byName.get("김치").qty, 900); // 잘 익은 김치 → 김치로 정규화
+  assert.equal(byName.get("김치").category, "produce");
   // 조리용 물은 장보기에서 빠진다
   assert.equal(byName.has("물"), false);
   // 상태는 todo로 시작
@@ -519,11 +522,11 @@ test("장보기 자동 합산: 같은 재료+단위 합치기, 상태 유지, �
 
   state = await getState(env, cookie, week);
   const byName2 = new Map(state.shopping.map((it) => [it.name, it]));
-  assert.equal(byName2.get("양파").qty, 5); // 2.5 + 2.5
+  assert.equal(byName2.get("양파").qty, 4.5); // 2.25 + 2.25
   assert.equal(byName2.get("양파").status, "have"); // 상태 유지
   assert.equal(byName2.get("대파").qty, 7); // 제육 4.5 + 김치찌개 2.5
   assert.equal(byName2.get("대파").status, "bought"); // 상태 유지
-  assert.equal(gen2.data.summary.updated, 15);
+  assert.equal(gen2.data.summary.updated, 13); // 큰술·작은술 등 단위 환산 병합으로 항목 수가 줄었다
   assert.equal(gen2.data.summary.removed, 0);
   assert.equal(byName2.get("우유").source, "manual"); // 수동 항목 유지
   assert.equal(byName2.get("우유").estimatedPrice, 2800);
@@ -533,12 +536,12 @@ test("장보기 자동 합산: 같은 재료+단위 합치기, 상태 유지, �
   await call(env, "DELETE", `/api/meal-plans/${monJeyuk.id}`, { cookie });
   const gen3 = await call(env, "POST", "/api/shopping/generate", { cookie, body: { weekStart: week } });
   assert.equal(gen3.data.summary.recipeCount, 1);
-  assert.equal(gen3.data.summary.removed, 6);
+  assert.equal(gen3.data.summary.removed, 4); // 단위 환산 병합으로 정리되는 항목 수가 줄었다
   assert.equal(gen3.data.summary.itemCount, 9);
   state = await getState(env, cookie, week);
   const byName3 = new Map(state.shopping.map((it) => [it.name, it]));
   assert.equal(byName3.has("고추장"), false);
-  assert.equal(byName3.get("양파").qty, 2.5);
+  assert.equal(byName3.get("양파").qty, 2.5); // 2.25 → 2.5
   assert.equal(byName3.get("양파").status, "have");
   assert.equal(byName3.get("우유").source, "manual");
 
@@ -579,7 +582,7 @@ test("기준 인분 변경: 레시피 환산 즉시 반영 + 장보기 자동 �
   const byName = new Map(st2.shopping.map((i) => [i.name, i]));
   assert.equal(byName.get("양파").qty, 2); // 제육 1개 + 김치찌개 1개
   assert.equal(byName.get("양파").status, "have"); // 상태 유지
-  assert.equal(byName.get("양파").estimatedPrice, 3000); // 사용자가 적은 예상 가격 유지
+  assert.equal(byName.get("양파").estimatedPrice, 1333); // 9인분→4인분 비율로 예상 가격도 조정 (3000×4/9)
   assert.equal(byName.get("돼지고기 앞다리살").qty, 800); // 600 + 200
   assert.equal(byName.get("생수").source, "manual"); // 수동 항목 유지
   assert.equal(byName.get("생수").category, "bulk");
@@ -674,15 +677,17 @@ test("가격·구매 이력: 구매 완료 기록, 최근 구매가 자동 반�
   // 이력이 있어도 수동 항목(단위 없음)과 자동 항목(단위 개)은 따로 유지된다
   assert.ok(state.shopping.find((i) => i.name === "양파" && i.source === "manual" && i.unit === ""));
 
-  // 5) 구매 가격 없이 상태만 '구매 완료'로 바꾸면 예상 가격이 이력에 남는다
+  // 5) 예상 가격만 넣고 구매 완료를 눌러도 가격 이력에는 남지 않는다(실제 구매가만 기록)
   const leek = state.shopping.find((i) => i.name === "대파");
   await call(env, "PATCH", `/api/shopping/items/${leek.id}`, { cookie, body: { estimatedPrice: 2000 } });
   const leekBuy = await call(env, "PATCH", `/api/shopping/items/${leek.id}`, { cookie, body: { status: "bought" } });
-  assert.equal(leekBuy.data.historyRecorded, true);
-  assert.equal(leekBuy.data.item.lastPurchase.price, 2000);
-  assert.equal(leekBuy.data.item.lastPurchase.storeName, "");
-  // 이미 구매 완료인 항목을 다시 구매 완료로 눌러도 중복 기록하지 않는다
-  const leekAgain = await call(env, "PATCH", `/api/shopping/items/${leek.id}`, { cookie, body: { status: "bought" } });
+  assert.equal(leekBuy.data.historyRecorded, false);
+  assert.equal(leekBuy.data.item.lastPurchase, null);
+  // 실제 구매가를 넣으면 기록되고, 같은 구매가를 다시 저장해도 중복 기록하지 않는다
+  const leekPaid = await call(env, "PATCH", `/api/shopping/items/${leek.id}`, { cookie, body: { purchasedPrice: 1900, status: "bought" } });
+  assert.equal(leekPaid.data.historyRecorded, true);
+  assert.equal(leekPaid.data.item.lastPurchase.price, 1900);
+  const leekAgain = await call(env, "PATCH", `/api/shopping/items/${leek.id}`, { cookie, body: { purchasedPrice: 1900, status: "bought" } });
   assert.equal(leekAgain.data.historyRecorded, false);
   const leekHist = await call(env, "GET", `/api/shopping/price-history?name=${encodeURIComponent("대파")}`, { cookie });
   assert.equal(leekHist.data.records.length, 1);
@@ -1091,10 +1096,12 @@ test("공유 레시피 댓글: 작성·조회·삭제 권한(403)·공유 해제
   assert.equal(plazaByComments.data.recipes[0].id, rec.id);
   assert.equal(plazaByComments.data.recipes[1].id, curry.id);
 
-  // 삭제 권한: 타 방·타인·같은 방의 다른 구성원 모두 403
+  // 삭제 권한: 쓴 사람 본인과 레시피 주인 방만 삭제할 수 있다
   assert.equal((await call(env, "DELETE", `/api/shared-recipes/${rec.id}/comments/${commentA.id}`, { cookie: cookieB })).status, 403);
-  assert.equal((await call(env, "DELETE", `/api/shared-recipes/${rec.id}/comments/${commentB.id}`, { cookie: cookieA })).status, 403);
   assert.equal((await call(env, "DELETE", `/api/shared-recipes/${rec.id}/comments/${commentB.id}`, { cookie: joinB.cookie })).status, 403);
+  const spam = await call(env, "POST", `/api/shared-recipes/${rec.id}/comments`, { cookie: cookieB, body: { content: "광고 댓글" } });
+  assert.equal(spam.status, 201);
+  assert.equal((await call(env, "DELETE", `/api/shared-recipes/${rec.id}/comments/${spam.data.comment.id}`, { cookie: cookieA })).status, 200);
   assert.equal((await call(env, "DELETE", `/api/shared-recipes/${rec.id}/comments/${"f".repeat(32)}`, { cookie: cookieB })).status, 404);
 
   // 본인 댓글 삭제
@@ -1143,33 +1150,36 @@ test("사진 공유: 레시피·광장·가져오기·댓글 사진 저장과 �
   });
   assert.equal(made.status, 201, JSON.stringify(made.data).slice(0, 300));
   const rec = made.data.recipe;
-  assert.equal(rec.photoData, JPEG);
-  assert.equal(findRecipe(await getState(env, cookieA), "사진 잡채").photoData, JPEG);
+  assert.equal(rec.hasPhoto, true); assert.equal(rec.photoData, null);
+  assert.equal(findRecipe(await getState(env, cookieA), "사진 잡채").hasPhoto, true);
+  assert.equal((await call(env, "GET", `/api/recipes/${rec.id}/photo`, { cookie: cookieA })).data.photoData, JPEG);
+  assert.equal((await call(env, "GET", `/api/recipes/${rec.id}/photo`, { cookie: cookieB })).status, 404);
 
   // 사진 없이 추가하면 photoData 는 null
   const plain = await call(env, "POST", "/api/recipes", {
     cookie: cookieA, body: { title: "사진 없는 국", baseServings: 4, ingredients: [], steps: "" },
   });
   assert.equal(plain.status, 201);
-  assert.equal(plain.data.recipe.photoData, null);
+  assert.equal(plain.data.recipe.hasPhoto, false); assert.equal(plain.data.recipe.photoData, null);
   // 빈 문자열·null 도 사진 없음으로 허용
   const blank = await call(env, "POST", "/api/recipes", {
     cookie: cookieA, body: { title: "빈 사진 레시피", baseServings: 4, ingredients: [], steps: "", photoData: "" },
   });
   assert.equal(blank.status, 201);
-  assert.equal(blank.data.recipe.photoData, null);
+  assert.equal(blank.data.recipe.hasPhoto, false);
 
   // 2) 레시피 수정: 교체·제거
   const patched = await call(env, "PATCH", `/api/recipes/${rec.id}`, { cookie: cookieA, body: { photoData: WEBP } });
   assert.equal(patched.status, 200);
-  assert.equal(patched.data.recipe.photoData, WEBP);
+  assert.equal(patched.data.recipe.hasPhoto, true);
+  assert.equal((await call(env, "GET", `/api/recipes/${rec.id}/photo`, { cookie: cookieA })).data.photoData, WEBP);
   const cleared = await call(env, "PATCH", `/api/recipes/${rec.id}`, { cookie: cookieA, body: { photoData: null } });
   assert.equal(cleared.status, 200);
-  assert.equal(cleared.data.recipe.photoData, null);
-  assert.equal(findRecipe(await getState(env, cookieA), "사진 잡채").photoData, null);
+  assert.equal(cleared.data.recipe.hasPhoto, false);
+  assert.equal(findRecipe(await getState(env, cookieA), "사진 잡채").hasPhoto, false);
   const restored = await call(env, "PATCH", `/api/recipes/${rec.id}`, { cookie: cookieA, body: { photoData: JPEG } });
   assert.equal(restored.status, 200);
-  assert.equal(restored.data.recipe.photoData, JPEG);
+  assert.equal(restored.data.recipe.hasPhoto, true);
 
   // 3) 공유 광장 노출
   assert.equal((await call(env, "POST", `/api/recipes/${rec.id}/share`, { cookie: cookieA, body: {} })).status, 200);
@@ -1177,31 +1187,33 @@ test("사진 공유: 레시피·광장·가져오기·댓글 사진 저장과 �
   assert.equal(plazaB.status, 200);
   const plazaItem = plazaB.data.recipes.find((r) => r.id === rec.id);
   assert.ok(plazaItem);
-  assert.equal(plazaItem.photoData, JPEG);
+  assert.equal(plazaItem.hasPhoto, true); assert.equal(plazaItem.photoData, null);
+  assert.equal((await call(env, "GET", `/api/shared-recipes/${rec.id}/photo`, { cookie: cookieB })).data.photoData, JPEG);
 
   // 4) 가져오기: photo_data 도 함께 복사
   const imported = await call(env, "POST", `/api/shared-recipes/${rec.id}/import`, { cookie: cookieB, body: {} });
   assert.equal(imported.status, 201);
-  assert.equal(imported.data.recipe.photoData, JPEG);
+  assert.equal(imported.data.recipe.hasPhoto, true);
   const copyInState = findRecipe(await getState(env, cookieB), "사진 잡채");
-  assert.equal(copyInState.photoData, JPEG);
+  assert.equal(copyInState.hasPhoto, true);
 
   // 5) 댓글 사진 첨부·조회
   const withPhoto = await call(env, "POST", `/api/shared-recipes/${rec.id}/comments`, {
     cookie: cookieB, body: { content: "따라 해봤어요", photoData: PNG },
   });
   assert.equal(withPhoto.status, 201, JSON.stringify(withPhoto.data).slice(0, 300));
-  assert.equal(withPhoto.data.comment.photoData, PNG);
+  assert.equal(withPhoto.data.comment.hasPhoto, true); assert.equal(withPhoto.data.comment.photoData, null);
   const textOnly = await call(env, "POST", `/api/shared-recipes/${rec.id}/comments`, {
     cookie: cookieB, body: { content: "사진 없는 댓글" },
   });
   assert.equal(textOnly.status, 201);
-  assert.equal(textOnly.data.comment.photoData, null);
+  assert.equal(textOnly.data.comment.hasPhoto, false);
   const commentList = await call(env, "GET", `/api/shared-recipes/${rec.id}/comments`, { cookie: cookieA });
   assert.equal(commentList.status, 200);
-  assert.equal(commentList.data.comments[0].photoData, PNG);
+  assert.equal(commentList.data.comments[0].hasPhoto, true);
+  assert.equal((await call(env, "GET", `/api/shared-recipes/${rec.id}/comments/${commentList.data.comments[0].id}/photo`, { cookie: cookieB })).data.photoData, PNG);
   assert.equal(commentList.data.comments[0].content, "따라 해봤어요");
-  assert.equal(commentList.data.comments[1].photoData, null);
+  assert.equal(commentList.data.comments[1].hasPhoto, false);
 
   // 6) 허용되지 않은 MIME·형식 차단 (SVG 등 스크립트 위험 포맷 포함 400)
   const SVG = "data:image/svg+xml;base64," + Buffer.from("<svg xmlns='http://www.w3.org/2000/svg' onload='alert(1)'/>").toString("base64");
@@ -1213,7 +1225,9 @@ test("사진 공유: 레시피·광장·가져오기·댓글 사진 저장과 �
   }
   // 잘못된 형식의 수정은 기존 사진을 바꾸지 않는다
   assert.equal((await call(env, "PATCH", `/api/recipes/${rec.id}`, { cookie: cookieA, body: { photoData: SVG } })).status, 400);
-  assert.equal(findRecipe(await getState(env, cookieA), "사진 잡채").photoData, JPEG);
+  assert.equal(findRecipe(await getState(env, cookieA), "사진 잡채").hasPhoto, true);
+  assert.equal((await call(env, "GET", `/api/recipes/${rec.id}/photo`, { cookie: cookieA })).data.photoData, JPEG);
+  assert.equal((await call(env, "GET", `/api/recipes/${rec.id}/photo`, { cookie: cookieB })).status, 404);
   // 댓글에도 같은 검증 적용
   assert.equal((await call(env, "POST", `/api/shared-recipes/${rec.id}/comments`, { cookie: cookieB, body: { content: "svg", photoData: SVG } })).status, 400);
   assert.equal((await call(env, "POST", `/api/shared-recipes/${rec.id}/comments`, { cookie: cookieB, body: { content: "html", photoData: "data:text/html;base64,AAAA" } })).status, 400);
@@ -1240,11 +1254,11 @@ test("사진 공유: 레시피·광장·가져오기·댓글 사진 저장과 �
     cookie: cookieA, body: { title: "꽉 찬 사진", baseServings: 4, ingredients: [], steps: "", photoData: maxLen },
   });
   assert.equal(okMax.status, 201, JSON.stringify(okMax.data).slice(0, 200));
-  assert.equal(okMax.data.recipe.photoData.length, 220000);
+  assert.equal(okMax.data.recipe.hasPhoto, true);
   // JPG 확장자 MIME 도 허용된다
   const jpgRes = await call(env, "PATCH", `/api/recipes/${rec.id}`, { cookie: cookieA, body: { photoData: JPG } });
   assert.equal(jpgRes.status, 200);
-  assert.equal(jpgRes.data.recipe.photoData, JPG);
+  assert.equal(jpgRes.data.recipe.hasPhoto, true);
 });
 
 test("기존 DB(photo_data 컬럼 없는 스키마)도 ensureShareSchema가 무중단 보강한다", async (t) => {
@@ -1268,23 +1282,23 @@ test("기존 DB(photo_data 컬럼 없는 스키마)도 ensureShareSchema가 무�
     body: { title: "보강 후 사진 레시피", baseServings: 4, ingredients: [], steps: "", photoData: PHOTO },
   });
   assert.equal(made.status, 201, JSON.stringify(made.data).slice(0, 300));
-  assert.equal(made.data.recipe.photoData, PHOTO);
+  assert.equal(made.data.recipe.hasPhoto, true);
 
   const recId = made.data.recipe.id;
   assert.equal((await call(env, "POST", `/api/recipes/${recId}/share`, { cookie: roomA.cookie, body: {} })).status, 200);
   const plazaB = await call(env, "GET", "/api/shared-recipes", { cookie: roomB.cookie });
-  assert.equal(plazaB.data.recipes.find((r) => r.id === recId).photoData, PHOTO);
+  assert.equal(plazaB.data.recipes.find((r) => r.id === recId).hasPhoto, true);
 
   const comment = await call(env, "POST", `/api/shared-recipes/${recId}/comments`, {
     cookie: roomB.cookie, body: { content: "보강 후 댓글 사진", photoData: PHOTO },
   });
   assert.equal(comment.status, 201, JSON.stringify(comment.data).slice(0, 300));
-  assert.equal(comment.data.comment.photoData, PHOTO);
+  assert.equal(comment.data.comment.hasPhoto, true);
 
   // 두 번째 호출(이미 컬럼이 있는 상태)도 오류 없이 통과해야 한다
   const again = await call(env, "GET", "/api/shared-recipes", { cookie: roomB.cookie });
   assert.equal(again.status, 200);
-  assert.equal(again.data.recipes[0].photoData, PHOTO);
+  assert.equal(again.data.recipes[0].hasPhoto, true);
 });
 
 test("레시피 음식 분류: 생성·수정·검증, 공유 광장 분류 필터, 가져오기 시 분류 복사", async (t) => {
@@ -1441,6 +1455,315 @@ test("기존 DB(category 컬럼 없는 스키마)도 ensureShareSchema가 분류
   assert.equal(findRecipe(st2, "제육볶음").category, "한식");
 });
 
+// ============================================================
+// 배포 전 개선: 속도 제한·개인 비밀번호·권한·사진 쿼터·장보기 정확도·주별 투표
+test("속도 제한: 방 코드 미리보기·방 만들기·입장에 429를 적용한다", async (t) => {
+  const env = await newEnv(t);
+  const created = await createRoom(env, { name: "상수" });
+  const code = created.data.room.code;
+  let last = 0;
+  for (let i = 0; i < 31; i++) {
+    last = (await call(env, "GET", `/api/room-preview?code=${code}`)).status;
+  }
+  assert.equal(last, 429);
+  // 다른 접속 주소는 제한에 걸리지 않는다
+  const other = await call(env, "GET", `/api/room-preview?code=${code}`, { headers: { "cf-connecting-ip": "203.0.113.9" } });
+  assert.equal(other.status, 200);
+  assert.equal(other.data.name, undefined);
+
+  // 방 만들기는 하루 5개까지 (위에서 1개 만들었으므로 4개 더 가능, 6번째는 429)
+  let createLast = 0;
+  for (let i = 0; i < 5; i++) {
+    createLast = (await call(env, "POST", "/api/rooms", { body: { roomName: `방${i}`, name: "상수" } })).status;
+  }
+  assert.equal(createLast, 429);
+
+  // 입장 시도는 10분에 30회까지
+  let joinLast = 0;
+  for (let i = 0; i < 31; i++) {
+    joinLast = (await call(env, "POST", "/api/join", { body: { code: "ZZZZZZ", name: "아무개" }, headers: { "cf-connecting-ip": "198.51.100.7" } })).status;
+  }
+  assert.equal(joinLast, 429);
+});
+
+test("개인 비밀번호와 권한: 방장 사칭 차단·초기화·내보내기·세션 무효화·방 삭제", async (t) => {
+  const env = await newEnv(t);
+  const created = await createRoom(env, { name: "상수", pin: "1111" });
+  const code = created.data.room.code;
+  const ownerCookie = created.cookie;
+
+  // 개인 비밀번호 없이/틀리게 방장 이름으로 들어올 수 없다
+  assert.equal((await call(env, "POST", "/api/join", { body: { code, name: "상수", pin: null } })).status, 400);
+  assert.equal((await call(env, "POST", "/api/join", { body: { code, name: "상수", pin: "9999" } })).status, 401);
+  const ownerAgain = await call(env, "POST", "/api/join", { body: { code, name: "상수", pin: "1111" } });
+  assert.equal(ownerAgain.status, 200);
+  assert.equal(ownerAgain.data.me.role, "owner");
+
+  // 신규 구성원은 개인 비밀번호를 정해야 하고, 재입장 때 확인한다
+  assert.equal((await call(env, "POST", "/api/join", { body: { code, name: "미영", pin: "12" } })).status, 400);
+  const wife = await call(env, "POST", "/api/join", { body: { code, name: "미영", pin: "2222" } });
+  assert.equal(wife.status, 200);
+  assert.equal((await call(env, "POST", "/api/join", { body: { code, name: "미영", pin: "3333" } })).status, 401);
+
+  // 일반 구성원은 방 설정·다른 구성원 정보를 바꿀 수 없다
+  assert.equal((await call(env, "PATCH", "/api/room", { cookie: wife.cookie, body: { baseServings: 4 } })).status, 403);
+  assert.equal((await call(env, "PATCH", "/api/room", { cookie: wife.cookie, body: { clearPassword: true } })).status, 403);
+  const state = await getState(env, ownerCookie);
+  const owner = state.members.find((m) => m.role === "owner");
+  const wifeMember = state.members.find((m) => m.name === "미영");
+  assert.equal(owner.hasPin, true);
+  assert.equal((await call(env, "PATCH", `/api/members/${owner.id}`, { cookie: wife.cookie, body: { name: "바꿈" } })).status, 403);
+  assert.equal((await call(env, "PATCH", `/api/members/${wifeMember.id}`, { cookie: wife.cookie, body: { avoid: "오이" } })).status, 200);
+
+  // 일반 구성원은 샘플 레시피(만든 사람 없음)를 지울 수 없고, 자기가 만든 레시피는 지울 수 있다
+  const seed = findRecipe(state, "제육볶음");
+  assert.equal((await call(env, "DELETE", `/api/recipes/${seed.id}`, { cookie: wife.cookie })).status, 403);
+  const mine = await call(env, "POST", "/api/recipes", { cookie: wife.cookie, body: { title: "미영표 국수", baseServings: 4, ingredients: [], steps: "1. 삶는다.\n2. 비빈다." } });
+  assert.equal(mine.status, 201);
+  assert.equal(mine.data.recipe.steps, "1. 삶는다.\n2. 비빈다."); // 조리 순서 줄바꿈 보존
+  assert.equal((await call(env, "DELETE", `/api/recipes/${mine.data.recipe.id}`, { cookie: wife.cookie })).status, 200);
+
+  // 방 비밀번호를 바꾸면 다른 기기 세션은 끊기고 방장 본인 세션은 유지된다
+  const wifeSession = await call(env, "POST", "/api/join", { body: { code, name: "미영", pin: "2222" } });
+  assert.equal((await call(env, "PATCH", "/api/room", { cookie: ownerCookie, body: { password: "가족비밀번호" } })).status, 200);
+  assert.equal((await call(env, "GET", "/api/state", { cookie: wifeSession.cookie })).status, 401);
+  assert.equal((await call(env, "GET", "/api/state", { cookie: ownerCookie })).status, 200);
+
+  // 방장이 구성원 개인 비밀번호를 초기화하면 기존 세션이 끊기고 새 비밀번호로 들어올 수 있다
+  const wife2 = await call(env, "POST", "/api/join", { body: { code, name: "미영", pin: "2222", password: "가족비밀번호" } });
+  assert.equal(wife2.status, 200);
+  assert.equal((await call(env, "PATCH", `/api/members/${wifeMember.id}`, { cookie: ownerCookie, body: { resetPin: true } })).status, 200);
+  assert.equal((await call(env, "GET", "/api/state", { cookie: wife2.cookie })).status, 401);
+  const wife3 = await call(env, "POST", "/api/join", { body: { code, name: "미영", pin: "7777", password: "가족비밀번호" } });
+  assert.equal(wife3.status, 200);
+  assert.equal((await call(env, "POST", "/api/join", { body: { code, name: "미영", pin: "2222", password: "가족비밀번호" } })).status, 401);
+
+  // 본인 개인 비밀번호 변경은 지금 비밀번호 확인이 필요하다
+  assert.equal((await call(env, "PATCH", `/api/members/${wifeMember.id}`, { cookie: wife3.cookie, body: { pin: "8888", currentPin: "0000" } })).status, 401);
+  assert.equal((await call(env, "PATCH", `/api/members/${wifeMember.id}`, { cookie: wife3.cookie, body: { pin: "8888", currentPin: "7777" } })).status, 200);
+
+  // 구성원 내보내기: 방장만, 세션 무효화
+  assert.equal((await call(env, "DELETE", `/api/members/${owner.id}`, { cookie: wife3.cookie })).status, 403);
+  assert.equal((await call(env, "DELETE", `/api/members/${wifeMember.id}`, { cookie: ownerCookie })).status, 200);
+  assert.equal((await call(env, "GET", "/api/state", { cookie: wife3.cookie })).status, 401);
+
+  // 방 삭제: 방장만, 방 코드 확인 필요
+  assert.equal((await call(env, "DELETE", "/api/room", { cookie: ownerCookie, body: { confirmCode: "ZZZZZZ" } })).status, 400);
+  assert.equal((await call(env, "DELETE", "/api/room", { cookie: ownerCookie, body: { confirmCode: code } })).status, 200);
+  assert.equal((await call(env, "GET", "/api/state", { cookie: ownerCookie })).status, 401);
+  assert.equal((await call(env, "GET", `/api/room-preview?code=${code}`, { headers: { "cf-connecting-ip": "203.0.113.10" } })).status, 404);
+});
+
+test("사진 쿼터와 지연 로딩: 목록 응답에 사진 원본이 없고 방별 총량을 제한한다", async (t) => {
+  const env = await newEnv(t);
+  const created = await createRoom(env, { name: "상수" });
+  const cookie = created.cookie;
+  const BIG = "data:image/webp;base64," + "A".repeat(219900);
+  let lastStatus = 0;
+  for (let i = 0; i < 15; i++) {
+    const res = await call(env, "POST", "/api/recipes", {
+      cookie, body: { title: `사진 메뉴 ${i}`, baseServings: 4, ingredients: [], steps: "", photoData: BIG },
+    });
+    lastStatus = res.status;
+    if (i < 13) assert.equal(res.status, 201, `사진 ${i}번째`);
+  }
+  assert.equal(lastStatus, 409); // 방별 사진 총량 상한 초과
+  const state = await getState(env, cookie);
+  assert.ok(!JSON.stringify(state).includes("A".repeat(1000)), "상태 응답에 사진 원본이 없어야 한다");
+  assert.ok(state.recipes.some((r) => r.hasPhoto));
+});
+
+test("댓글 속도 제한: 한 사람이 시간당 20개를 넘기면 429", async (t) => {
+  const env = await newEnv(t);
+  const roomA = await createRoom(env, { name: "상수" });
+  const roomB = await createRoom(env, { name: "미영" });
+  const rec = findRecipe(await getState(env, roomA.cookie), "제육볶음");
+  await call(env, "POST", `/api/recipes/${rec.id}/share`, { cookie: roomA.cookie, body: {} });
+  let last = 0;
+  for (let i = 0; i < 21; i++) {
+    last = (await call(env, "POST", `/api/shared-recipes/${rec.id}/comments`, { cookie: roomB.cookie, body: { content: `댓글 ${i}` } })).status;
+  }
+  assert.equal(last, 429);
+});
+
+test("장보기 정확도: 단위 환산·동의어·수동 병합·소량 재료", async (t) => {
+  const env = await newEnv(t);
+  const created = await createRoom(env, { name: "상수", baseServings: 4 });
+  const cookie = created.cookie;
+  const week = (await getState(env, cookie)).weekStart;
+  const mk = async (title, ingredients, baseServings = 4) => {
+    const res = await call(env, "POST", "/api/recipes", { cookie, body: { title, baseServings, ingredients, steps: "" } });
+    assert.equal(res.status, 201, JSON.stringify(res.data));
+    return res.data.recipe;
+  };
+  const r1 = await mk("단위 테스트 1", [
+    { name: "다진 마늘", qty: 1, unit: "큰술" },
+    { name: "달걀", qty: 2, unit: "개" },
+    { name: "돼지고기", qty: 0.5, unit: "kg" },
+    { name: "우유", qty: 0.5, unit: "L" },
+  ]);
+  const r2 = await mk("단위 테스트 2", [
+    { name: "간마늘", qty: 3, unit: "작은술" },
+    { name: "계란", qty: 3, unit: "개" },
+    { name: "돼지고기", qty: 300, unit: "g" },
+    { name: "우유", qty: 200, unit: "ml" },
+  ]);
+  const r3 = await mk("소량 테스트", [{ name: "후춧가루", qty: 0.5, unit: "작은술" }], 30);
+  for (const [i, r] of [r1, r2, r3].entries()) {
+    await call(env, "POST", "/api/meal-plans", { cookie, body: { weekStart: week, dayOfWeek: i, slot: "dinner", recipeId: r.id } });
+  }
+  // 자동 합산 전에 수동으로 계란 10개를 넣어 두면 한 줄로 합쳐진다
+  const manual = await call(env, "POST", "/api/shopping/items", { cookie, body: { weekStart: week, name: "계란", qty: 10, unit: "개" } });
+  assert.equal(manual.status, 201);
+  await call(env, "POST", "/api/shopping/generate", { cookie, body: { weekStart: week } });
+  const state = await getState(env, cookie, week);
+  const byName = new Map(state.shopping.map((it) => [it.name, it]));
+  assert.equal(byName.get("다진 마늘").qty, 2); // 1큰술 + 3작은술(=1큰술)
+  assert.equal(byName.get("다진 마늘").unit, "큰술");
+  assert.equal(byName.get("계란").qty, 15); // 수동 10 + 달걀 2 + 계란 3 (한 줄)
+  assert.equal(state.shopping.filter((it) => it.name === "계란").length, 1);
+  assert.equal(byName.get("돼지고기").qty, 800); // 0.5kg + 300g
+  assert.equal(byName.get("돼지고기").unit, "g");
+  assert.equal(byName.get("우유").qty, 700); // 0.5L + 200ml
+  assert.ok(byName.get("후춧가루").qty > 0, "소량 재료가 0으로 사라지면 안 된다");
+
+  // 식단에서 계란 메뉴를 빼면 수동분 10개만 남는다
+  const plans = state.mealPlans;
+  for (const plan of plans.filter((plan) => plan.recipeId === r1.id || plan.recipeId === r2.id)) {
+    await call(env, "DELETE", `/api/meal-plans/${plan.id}`, { cookie });
+  }
+  await call(env, "POST", "/api/shopping/generate", { cookie, body: { weekStart: week } });
+  const state2 = await getState(env, cookie, week);
+  assert.equal(state2.shopping.find((it) => it.name === "계란").qty, 10);
+});
+
+test("투표 주별 분리와 지난주 식단 복사", async (t) => {
+  const env = await newEnv(t);
+  const created = await createRoom(env, { name: "상수", baseServings: 4 });
+  const cookie = created.cookie;
+  const state0 = await getState(env, cookie);
+  const week = state0.weekStart;
+  const nextWeekDate = new Date(Date.parse(week) + 7 * 86400000).toISOString().slice(0, 10);
+  const rec = findRecipe(state0, "제육볶음");
+  await call(env, "POST", `/api/recipes/${rec.id}/vote`, { cookie, body: { weekStart: week } });
+  await call(env, "POST", "/api/meal-plans", { cookie, body: { weekStart: week, dayOfWeek: 0, slot: "dinner", recipeId: rec.id } });
+
+  // 다음 주에는 지난주 표가 보이지 않는다
+  const nextState = await getState(env, cookie, nextWeekDate);
+  assert.equal(findRecipe(nextState, "제육볶음").votes.count, 0);
+  assert.equal(nextState.mealPlans.length, 0);
+  // 이번 주 표는 그대로
+  assert.equal(findRecipe(await getState(env, cookie, week), "제육볶음").votes.count, 1);
+
+  // 지난주 식단 복사
+  const copied = await call(env, "POST", "/api/meal-plans/copy-previous-week", { cookie, body: { weekStart: nextWeekDate } });
+  assert.equal(copied.status, 200);
+  assert.equal(copied.data.copied, 1);
+  const copiedAgain = await call(env, "POST", "/api/meal-plans/copy-previous-week", { cookie, body: { weekStart: nextWeekDate } });
+  assert.equal(copiedAgain.data.copied, 0);
+  assert.equal(copiedAgain.data.skipped, 1);
+  assert.equal((await getState(env, cookie, nextWeekDate)).mealPlans.length, 1);
+});
+
+test("기존 데이터베이스 보강: 개인 비밀번호·속도 제한·주별 투표 컬럼이 자동 적용된다", async (t) => {
+  // 개선 전 스키마를 흉내 낸다: 새 컬럼·테이블 제거 + 예전 투표 유일 제약 복원
+  const oldSchema = schemaSql
+    .replace(/,\n  last_active_at TEXT\n\);/, "\n);")
+    .replace(/\n  pin_salt TEXT,[^\n]*\n  pin_hash TEXT,\n  pin_iterations INTEGER,\n  pin_fail_count INTEGER NOT NULL DEFAULT 0,\n  pin_locked_until TEXT,/, "")
+    .replace(/\n  week_start TEXT NOT NULL DEFAULT '',[^\n]*/, "")
+    .replace("UNIQUE (recipe_id, member_id, week_start)", "UNIQUE (recipe_id, member_id)")
+    .replace(/,\n  manual_qty REAL,[^\n]*\n  auto_qty REAL[^\n]*/, "")
+    .replace(/,\n  shopping_item_id TEXT[^\n]*/, "")
+    .replace(/\n-- 접속 주소\(해시\) 기준 속도 제한 기록[^\n]*\nCREATE TABLE IF NOT EXISTS rate_limits \([^;]*;/, "")
+    .replace(/\nCREATE INDEX IF NOT EXISTS idx_votes_week[^\n]*/, "")
+    .replace(/\nCREATE INDEX IF NOT EXISTS idx_rate_limits_window[^\n]*/, "");
+  assert.ok(!oldSchema.includes("pin_hash") && !oldSchema.includes("rate_limits"), "이전 스키마 시뮬레이션");
+  const DB = await openDb(oldSchema);
+  t.after(() => DB.close());
+  const env = { DB };
+
+  const created = await createRoom(env, { name: "상수", pin: "1111" });
+  const code = created.data.room.code;
+  // 개인 비밀번호가 없던 예전 구성원도 입장 때 새로 정할 수 있다
+  const joined = await call(env, "POST", "/api/join", { body: { code, name: "미영", pin: "2222" } });
+  assert.equal(joined.status, 200);
+  assert.equal((await call(env, "POST", "/api/join", { body: { code, name: "미영", pin: "9999" } })).status, 401);
+  // 주별 투표: 같은 메뉴에 이번 주와 다음 주 모두 투표할 수 있다
+  const state = await getState(env, created.cookie);
+  const rec = findRecipe(state, "제육볶음");
+  const nextWeekDate = new Date(Date.parse(state.weekStart) + 7 * 86400000).toISOString().slice(0, 10);
+  assert.equal((await call(env, "POST", `/api/recipes/${rec.id}/vote`, { cookie: created.cookie, body: { weekStart: state.weekStart } })).status, 200);
+  assert.equal((await call(env, "POST", `/api/recipes/${rec.id}/vote`, { cookie: created.cookie, body: { weekStart: nextWeekDate } })).status, 200);
+  assert.equal(findRecipe(await getState(env, created.cookie, nextWeekDate), "제육볶음").votes.count, 1);
+});
+
+test("새 방 알림: 환경 변수가 있을 때만 개인정보 없이 발행하고, 실패해도 방 생성은 성공한다", async (t) => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  const sent = [];
+  globalThis.fetch = async (url, opts) => { sent.push({ url, opts }); return new Response("ok", { status: 200 }); };
+
+  const env = await newEnv(t, { NTFY_TOPIC: "dummy-topic-for-test" });
+  const waits = [];
+  const ctx = { waitUntil: (promise) => waits.push(promise) };
+  const res = await handleApi(new Request("https://example.test/api/rooms", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ roomName: "비밀 방 이름", region: "양평군 서종면", baseServings: 9, name: "상수", pin: "1111" }),
+  }), env, ctx);
+  assert.equal(res.status, 201);
+  const created = await res.json();
+  await Promise.all(waits);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].url, "https://ntfy.sh/");
+  const payload = JSON.parse(sent[0].opts.body);
+  assert.equal(payload.topic, "dummy-topic-for-test");
+  assert.equal(payload.title, "우리집 식탁");
+  assert.match(payload.message, /새 방이 만들어졌어요 \(기준 9인분, 전체 방 1개\)/);
+  assert.equal(payload.priority, 4);
+  const serialized = JSON.stringify(payload);
+  assert.ok(!serialized.includes("비밀 방 이름") && !serialized.includes(created.room.code)
+    && !serialized.includes("상수") && !serialized.includes("양평"), "알림에 개인정보가 없어야 한다");
+
+  // 알림 발행이 실패해도 방 생성은 성공한다
+  globalThis.fetch = async () => { throw new Error("network down"); };
+  const waits2 = [];
+  const res2 = await handleApi(new Request("https://example.test/api/rooms", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ roomName: "둘째 방", baseServings: 4, name: "미영", pin: "2222" }),
+  }), env, { waitUntil: (promise) => waits2.push(promise) });
+  assert.equal(res2.status, 201);
+  await Promise.all(waits2);
+
+  // 환경 변수가 없으면 알림을 보내지 않는다
+  let fetchCount = 0;
+  globalThis.fetch = async () => { fetchCount++; return new Response("ok"); };
+  const envNoTopic = await newEnv(t);
+  const res3 = await handleApi(new Request("https://example.test/api/rooms", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ roomName: "셋째 방", baseServings: 4, name: "상수", pin: "1111" }),
+  }), envNoTopic, { waitUntil: () => {} });
+  assert.equal(res3.status, 201);
+  assert.equal(fetchCount, 0);
+
+  // 속도 제한에 걸린 방 생성 시도에는 알림을 보내지 않는다
+  const envLimited = await newEnv(t, { NTFY_TOPIC: "dummy-topic-for-test", NTFY_SERVER: "https://ntfy.example.test/" });
+  const sentLimited = [];
+  globalThis.fetch = async (url, opts) => { sentLimited.push({ url, opts }); return new Response("ok"); };
+  let lastStatus = 0;
+  for (let i = 0; i < 6; i++) {
+    const waitsN = [];
+    const r = await handleApi(new Request("https://example.test/api/rooms", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ roomName: `방${i}`, baseServings: 4, name: "상수", pin: "1111" }),
+    }), envLimited, { waitUntil: (promise) => waitsN.push(promise) });
+    lastStatus = r.status;
+    await Promise.all(waitsN);
+  }
+  assert.equal(lastStatus, 429);
+  assert.equal(sentLimited.length, 5); // 실제로 만들어진 5개만 알림
+  assert.equal(sentLimited[0].url, "https://ntfy.example.test/");
+});
+
 test("정적 검증: 프론트/백엔드 공유 API 경로 일치, CSP·XSS 안전 규칙", async () => {
   const appJs = fs.readFileSync(path.join(__dirname, "../public/app.js"), "utf8");
   const apiJs = fs.readFileSync(path.join(__dirname, "../functions/api/[[path]].js"), "utf8");
@@ -1481,10 +1804,12 @@ test("정적 검증: 프론트/백엔드 공유 API 경로 일치, CSP·XSS 안�
   // 사진 미리보기·빼기·카드 썸네일·상세 큰 사진·댓글 사진 템플릿
   assert.ok(appJs.includes('data-action="remove-recipe-photo"'), "레시피 사진 빼기 버튼");
   assert.ok(appJs.includes('data-action="remove-comment-photo"'), "댓글 사진 빼기 버튼");
-  assert.ok(appJs.includes("class=\"recipe-thumb\"") && appJs.includes("${esc(r.photoData)}"), "카드 썸네일 esc 이스케이프");
-  assert.ok(appJs.includes("class=\"recipe-photo-lg\""), "상세 시트 큰 사진");
-  assert.ok(appJs.includes("class=\"comment-photo\"") && appJs.includes("${esc(c.photoData)}"), "댓글 사진 esc 이스케이프");
-  assert.ok(appJs.includes("photoData: state.recipePhoto || null") && appJs.includes("photoData: state.commentPhoto || null"), "레시피·댓글 저장 시 photoData 전송");
+  assert.ok(appJs.includes("lazyPhotoHtml(r.hasPhoto") && appJs.includes("data-photo-path"), "사진 지연 로딩");
+  assert.ok(!appJs.includes("${esc(r.photoData)}") && !appJs.includes("${esc(c.photoData)}"), "목록 응답 사진 원본 직접 사용 금지");
+  assert.ok(appJs.includes("payload.photoData = state.recipePhoto") && appJs.includes("photoData: state.commentPhoto || null"), "레시피·댓글 저장 시 photoData 전송");
+  assert.ok(html.includes('rel="manifest"'), "홈 화면 설치 정보 연결");
+  const swJs = fs.readFileSync(path.join(__dirname, "../public/sw.js"), "utf8");
+  assert.ok(swJs.includes("/api/"), "서비스 워커가 API 응답을 캐시하지 않음");
   assert.ok(appJs.includes("완성 사진 (선택 · 자동 압축)") && appJs.includes("📷 사진 첨부 (선택)"), "사진 선택 UI 문구");
   // 서버: 사진 검증·스키마 보강·응답 연동
   assert.ok(apiJs.includes("MAX_PHOTO_DATA_LENGTH = 220000"), "서버 사진 문자열 상한 220,000자");

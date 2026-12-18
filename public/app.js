@@ -105,8 +105,10 @@
     shopView: "list",    // list | store
     nearby: null,
     previewCode: null,
-    recipePhoto: null,   // 레시피 시트에서 편집 중인 완성 사진 Data URL
-    commentPhoto: null,  // 댓글 폼에서 편집 중인 사진 Data URL
+    recipePhoto: null,   // 레시피 시트에서 새로 고른 완성 사진
+    recipePhotoAction: "none", // keep(기존 유지) | replace(새 사진) | remove(사진 빼기) | none
+    recipePhotoHadExisting: false,
+    commentPhoto: null,  // 댓글 폼에서 편집 중인 사진
     photoBusy: null,     // 사진 압축 중이면 그 Promise (저장 전에 기다림)
   };
 
@@ -171,6 +173,51 @@
       document.body.removeChild(ta);
       return ok;
     } catch { return false; }
+  }
+
+  const ALLERGY_NOTE = "알레르기 주의 표시는 보조용이에요. 심각한 알레르기가 있으면 재료와 조리 과정을 직접 확인해 주세요.";
+  const PIN_RE = /^[0-9]{4}$/;
+  function readPin(selector, label) {
+    const el = $(selector);
+    const pin = el ? el.value.trim() : "";
+    if (!PIN_RE.test(pin)) throw new UserError(`${label}은(는) 숫자 4자리로 입력해 주세요.`);
+    return pin;
+  }
+  function isOwner() {
+    const d = state.data;
+    if (!d) return false;
+    if (d.me && d.me.role === "owner") return true;
+    const me = (d.members || []).find((m) => m.isMe);
+    return !!(me && me.role === "owner");
+  }
+  function inviteUrl(code) { return `${location.origin}/?code=${code}`; }
+
+  // 사진 지연 로딩: 상태 응답에는 hasPhoto만 오고, 원본은 사진 전용 주소에서 따로 받는다.
+  const photoCache = new Map(); // 주소 -> Promise<string|null>
+  const PHOTO_PLACEHOLDER = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 90'%3E%3Crect width='120' height='90' fill='%23f6f4ec'/%3E%3Ctext x='60' y='52' font-size='28' text-anchor='middle'%3E%F0%9F%8D%B1%3C/text%3E%3C/svg%3E";
+  function lazyPhotoHtml(hasPhoto, path, className, alt) {
+    if (!hasPhoto || !path) return "";
+    return `<img class="${className} lazy-photo" src="${PHOTO_PLACEHOLDER}" data-photo-path="${esc(path)}" alt="${esc(alt)}" loading="lazy">`;
+  }
+  function fetchPhoto(path) {
+    if (!photoCache.has(path)) {
+      photoCache.set(path, api("GET", path)
+        .then((res) => (res && res.photoData) || null)
+        .catch(() => null));
+    }
+    return photoCache.get(path);
+  }
+  function hydrateLazyPhotos(rootEl) {
+    $$("img[data-photo-path]", rootEl || document).forEach((img) => {
+      const path = img.dataset.photoPath;
+      if (!path || img.dataset.photoLoaded === "1") return;
+      img.dataset.photoLoaded = "1";
+      fetchPhoto(path).then((dataUrl) => {
+        if (!document.body.contains(img)) return;
+        if (dataUrl) { img.src = dataUrl; img.classList.remove("lazy-photo"); }
+        else img.classList.add("hidden");
+      });
+    });
   }
 
   // ============================================================
@@ -255,6 +302,7 @@
   }
   function setRecipePhoto(dataUrl) {
     state.recipePhoto = dataUrl || null;
+    if (dataUrl) state.recipePhotoAction = "replace";
     const box = $("#rf-photo-preview");
     const clearBtn = $("#rf-photo-clear");
     if (box) {
@@ -294,7 +342,7 @@
   }
   async function refresh() {
     await loadState();
-    renderApp();
+    renderRoot();
   }
 
   function showAuth() {
@@ -346,6 +394,7 @@
     }
     else if (state.tab === "shopping") body.innerHTML = shoppingTabHtml();
     else body.innerHTML = familyTabHtml();
+    hydrateLazyPhotos(body);
   }
 
   function weekBarHtml() {
@@ -372,7 +421,7 @@
       const tagText = w.tags.map((t) => esc(t.tag)).join(", ");
       const detail = w.tags.flatMap((t) => t.ingredients).join(", ");
       return `<span class="warn-chip" title="${esc(detail)}">⚠ ${esc(w.memberName)} · ${tagText}</span>`;
-    }).join("")}</div>`;
+    }).join("")}</div><p class="warn-allergy-note">${ALLERGY_NOTE}</p>`;
   }
   function categoryLabelOf(key) {
     const c = (state.data.categories || []).find((x) => x.key === key);
@@ -392,7 +441,10 @@
     const todayIdx = d.weekStart === mondayOfStr(d.today) ? d.todayIndex : -1;
 
     let html = weekBarHtml();
-    html += `<h2 class="section-title">이번 주 식단</h2>
+    html += `<div class="plan-tools">
+        <button type="button" class="secondary-btn small" data-action="copy-previous-week">지난주 식단 복사</button>
+      </div>
+      <h2 class="section-title">이번 주 식단</h2>
       <p class="section-sub">요일·끼니별로 메뉴를 배치해 보세요. 메뉴 이름을 누르면 재료와 우리 집 인분 환산량을 볼 수 있어요.</p>
       <div class="day-list">`;
 
@@ -480,7 +532,7 @@
         <p class="section-sub">다른 방이 광장에 공유한 레시피를 우리 집 기준 <strong>${d.room.baseServings}인분</strong>으로 환산해 보고, 마음에 들면 우리 방으로 가져올 수 있어요.</p>
         ${seg}
         <div class="recipe-toolbar">
-          <input id="plaza-search" type="search" maxlength="60" placeholder="메뉴 이름·재료·방 이름으로 찾기" value="${esc(state.plazaQuery)}" aria-label="공유 레시피 검색">
+          <input id="plaza-search" type="search" maxlength="60" placeholder="메뉴·재료 검색" value="${esc(state.plazaQuery)}" aria-label="공유 레시피 검색">
           <select id="plaza-sort" class="plaza-sort" aria-label="공유 레시피 정렬">
             <option value="latest"${state.plazaSort === "latest" ? " selected" : ""}>최신 공유순</option>
             <option value="comments"${state.plazaSort === "comments" ? " selected" : ""}>댓글 많은 순</option>
@@ -494,7 +546,7 @@
       <p class="section-sub">레시피마다 원래 기준 인분을 우리 집 기준 <strong>${d.room.baseServings}인분</strong>으로 자동 환산해 보여 드려요.</p>
       ${seg}
       <div class="recipe-toolbar">
-        <input id="recipe-search" type="search" maxlength="30" placeholder="메뉴 이름·재료로 찾기" value="${esc(state.recipeQuery)}" aria-label="레시피 검색">
+        <input id="recipe-search" type="search" maxlength="30" placeholder="메뉴·재료 검색" value="${esc(state.recipeQuery)}" aria-label="레시피 검색">
         <button type="button" class="primary-btn small" data-action="open-recipe-form">＋ 새 레시피</button>
       </div>
       ${categoryChipsHtml(state.recipeCategory, "mine")}
@@ -527,7 +579,7 @@
       if (seq === state.plazaSeq) {
         state.plazaLoading = false;
         const box = $("#plaza-list");
-        if (box) box.innerHTML = plazaCardsHtml();
+        if (box) { box.innerHTML = plazaCardsHtml(); hydrateLazyPhotos(box); }
       }
     }
   }
@@ -560,7 +612,7 @@
           <h3 class="recipe-title">${esc(r.title)}</h3>
           ${r.description ? `<p class="recipe-desc">${esc(r.description)}</p>` : ""}
         </div>
-        ${r.photoData ? `<img class="recipe-thumb" src="${esc(r.photoData)}" alt="${esc(r.title)} 완성 사진" loading="lazy">` : ""}
+        ${lazyPhotoHtml(r.hasPhoto, `/shared-recipes/${encodeURIComponent(r.id)}/photo`, "recipe-thumb", `${r.title} 완성 사진`)}
       </div>
       <div class="recipe-meta">
         ${recipeCategoryBadgeHtml(r.category)}
@@ -623,7 +675,7 @@
           <h3 class="recipe-title">${esc(r.title)}</h3>
           ${r.description ? `<p class="recipe-desc">${esc(r.description)}</p>` : ""}
         </div>
-        ${r.photoData ? `<img class="recipe-thumb" src="${esc(r.photoData)}" alt="${esc(r.title)} 완성 사진" loading="lazy">` : ""}
+        ${lazyPhotoHtml(r.hasPhoto, `/recipes/${encodeURIComponent(r.id)}/photo`, "recipe-thumb", `${r.title} 완성 사진`)}
       </div>
       <div class="recipe-meta">
         ${recipeCategoryBadgeHtml(r.category)}
@@ -712,13 +764,18 @@
 
     let storeLine = "";
     if (stores.length) {
+      // 선택칸 안에서는 긴 가게 이름이 잘리므로, 전체 이름은 아래 안내 문구로 접어 보여 준다.
+      const storeHint = designated
+        ? `<div class="shop-last">구매처: ${esc(designated.name)}</div>`
+        : autoRecs.length
+          ? `<div class="shop-last">자동 추천: ${esc(autoRecs[0].name)}${autoRecs.length > 1 ? ` 외 ${autoRecs.length - 1}곳` : ""}</div>`
+          : "";
       storeLine = `<div class="shop-store-line">
-        <select class="store-select" data-action="item-store" data-id="${it.id}" aria-label="${esc(it.name)} 구매처 지정">
-          <option value="">${autoRecs.length ? `자동 추천 · ${esc(autoRecs[0].name)}${autoRecs.length > 1 ? ` 외 ${autoRecs.length - 1}곳` : ""}` : "구매처 자동 (추천 없음)"}</option>
-          ${stores.map((s) => `<option value="${s.id}"${it.storeId === s.id ? " selected" : ""}>${esc(s.name)}</option>`).join("")}
-        </select>
+        <button type="button" class="store-picker-btn" data-action="open-store-picker" data-id="${it.id}" aria-label="${esc(it.name)} 구매처 지정">
+          <span>${designated ? esc(designated.name) : autoRecs.length ? "자동 추천으로 두기" : "구매처 자동 (추천 없음)"}</span><span aria-hidden="true">▾</span>
+        </button>
         ${effectiveStore ? `<a class="map-link" href="${kakaoUrl(storeQuery(effectiveStore))}" target="_blank" rel="noopener">지도</a>` : ""}
-      </div>`;
+      </div>${storeHint}`;
     }
 
     return `<li class="shop-item ${it.status}">
@@ -896,6 +953,7 @@
     // 도구 막대
     html += `<div class="shop-toolbar">
       <button type="button" class="primary-btn small" data-action="shop-generate">🧺 이번 주 식단으로 자동 합산</button>
+      <button type="button" class="secondary-btn small" data-action="share-shopping">장보기 목록 공유·복사</button>
       <div class="view-toggle" role="tablist" aria-label="장보기 보기 방식">
         <button type="button" class="${state.shopView === "list" ? "active" : ""}" data-action="shop-view" data-view="list">목록</button>
         <button type="button" class="${state.shopView === "store" ? "active" : ""}" data-action="shop-view" data-view="store">구매처별 모아보기</button>
@@ -909,13 +967,13 @@
     html += `<form id="manual-shop-form" class="card manual-form" novalidate>
       <h3 class="card-title">직접 추가</h3>
       <div class="manual-row">
-        <input id="manual-name" maxlength="30" placeholder="예: 우유, 생수, 계란" aria-label="항목 이름" required>
+        <input id="manual-name" maxlength="30" placeholder="예: 우유, 계란" aria-label="항목 이름" required>
         <input id="manual-qty" type="number" inputmode="decimal" step="0.1" min="0" placeholder="수량" aria-label="수량">
         <input id="manual-unit" list="unit-list" maxlength="10" placeholder="단위" aria-label="단위">
       </div>
       <div class="manual-row">
-        <input id="manual-note" maxlength="20" placeholder="단위 메모 (예: 1L, 30구 1판)" aria-label="단위 메모">
-        <input id="manual-price" type="number" inputmode="numeric" min="0" step="100" placeholder="예상 가격(원)" aria-label="예상 가격">
+        <input id="manual-note" maxlength="20" placeholder="예: 1L, 30구" aria-label="단위 메모">
+        <input id="manual-price" type="number" inputmode="numeric" min="0" step="100" placeholder="예상 가격" aria-label="예상 가격">
         <button type="submit" class="secondary-btn">추가</button>
       </div>
       <p class="hint">예상 가격을 비워 두면 예전에 기록한 최근 구매가가 있으면 자동으로 채워 드려요.</p>
@@ -929,12 +987,12 @@
         <div class="uc-col">
           <strong>A 상품</strong>
           <input id="uc-a-price" type="number" inputmode="numeric" min="0" placeholder="가격(원)" aria-label="A 상품 가격">
-          <input id="uc-a-amount" type="number" inputmode="decimal" min="0" step="any" placeholder="용량 또는 개수" aria-label="A 상품 용량">
+          <input id="uc-a-amount" type="number" inputmode="decimal" min="0" step="any" placeholder="용량·개수" aria-label="A 상품 용량">
         </div>
         <div class="uc-col">
           <strong>B 상품</strong>
           <input id="uc-b-price" type="number" inputmode="numeric" min="0" placeholder="가격(원)" aria-label="B 상품 가격">
-          <input id="uc-b-amount" type="number" inputmode="decimal" min="0" step="any" placeholder="용량 또는 개수" aria-label="B 상품 용량">
+          <input id="uc-b-amount" type="number" inputmode="decimal" min="0" step="any" placeholder="용량·개수" aria-label="B 상품 용량">
         </div>
       </div>
       <div class="uc-unit-row">
@@ -1073,8 +1131,12 @@
   function familyTabHtml() {
     const d = state.data;
     const room = d.room;
+    const owner = isOwner();
+    const dis = owner ? "" : " disabled";
+    const ownerNote = owner ? "" : '<p class="owner-only-note">방 이름·동네·기준 인분·방 비밀번호 같은 방 설정은 방장만 바꿀 수 있어요. 바꾸고 싶은 내용이 있으면 방장에게 부탁해 주세요.</p>';
     return `<h2 class="section-title">가족·설정</h2>
       <p class="section-sub">방 코드와 기준 인분, 구성원의 못 먹는 재료, 단골 가게를 관리해요.</p>
+      ${ownerNote}
 
       <section class="card">
         <h3 class="card-title">방 코드</h3>
@@ -1083,19 +1145,19 @@
           <button type="button" class="secondary-btn small" data-action="copy-code">코드 복사</button>
           <button type="button" class="secondary-btn small" data-action="copy-invite">초대 문구 복사</button>
         </div>
-        <p class="hint">방 코드를 아는 가족은 ‘방 들어가기’에서 코드와 이름을 입력해 바로 들어올 수 있어요.${room.hasPassword ? " 이 방은 비밀번호가 걸려 있어요." : ""}</p>
+        <p class="hint">초대 링크를 받은 가족은 링크를 열어 이름과 내 개인 비밀번호(숫자 4자리)를 정하면 들어올 수 있어요.${room.hasPassword ? " 이 방은 방 비밀번호도 걸려 있어요." : ""}</p>
         <form id="room-name-form" class="inline-form" novalidate>
           <label for="room-name-input">방 이름</label>
           <div class="inline-row">
-            <input id="room-name-input" maxlength="40" value="${esc(room.name)}" required>
-            <button type="submit" class="secondary-btn small">저장</button>
+            <input id="room-name-input" maxlength="40" value="${esc(room.name)}" required${dis}>
+            <button type="submit" class="secondary-btn small"${dis}>저장</button>
           </div>
         </form>
         <form id="room-region-form" class="inline-form" novalidate>
           <label for="room-region-input">우리 동네</label>
           <div class="inline-row">
-            <input id="room-region-input" maxlength="40" value="${esc(room.region)}" placeholder="예: 양평군 서종면">
-            <button type="submit" class="secondary-btn small">저장</button>
+            <input id="room-region-input" maxlength="40" value="${esc(room.region)}" placeholder="예: 양평군 서종면"${dis}>
+            <button type="submit" class="secondary-btn small"${dis}>저장</button>
           </div>
           <p class="hint">동네 이름은 주변 마트·시장 검색과 지도 링크에 쓰여요.</p>
         </form>
@@ -1105,9 +1167,9 @@
         <h3 class="card-title">우리 집 기준 인분</h3>
         <form id="base-servings-form" class="inline-form" novalidate>
           <div class="inline-row">
-            <input id="base-servings-input" type="number" inputmode="numeric" min="1" max="30" step="1" value="${room.baseServings}" required aria-label="기준 인분">
+            <input id="base-servings-input" type="number" inputmode="numeric" min="1" max="30" step="1" value="${room.baseServings}" required aria-label="기준 인분"${dis}>
             <span>인분</span>
-            <button type="submit" class="secondary-btn small">적용</button>
+            <button type="submit" class="secondary-btn small"${dis}>적용</button>
           </div>
           <p class="hint">바꾸면 모든 레시피의 재료 환산이 즉시 바뀌고, 이미 만든 장보기 목록의 자동 합산 수량도 새 인분으로 다시 계산돼요(체크 상태·가격은 유지).</p>
         </form>
@@ -1115,19 +1177,19 @@
 
       <section class="card">
         <h3 class="card-title">방 비밀번호</h3>
-        <p class="hint">${room.hasPassword ? "지금은 비밀번호가 설정되어 있어요. 방에 들어올 때 코드와 함께 입력해야 합니다." : "지금은 비밀번호가 없어요. 방 코드만 알면 들어올 수 있으니, 필요하면 정해 주세요."}</p>
+        <p class="hint">${room.hasPassword ? "지금은 비밀번호가 설정되어 있어요. 방에 들어올 때 코드와 함께 입력해야 합니다." : "지금은 비밀번호가 없어요. 방 코드만 알면 들어올 수 있으니, 필요하면 정해 주세요."} 비밀번호를 정하거나 바꿀 때는 4자 이상으로 입력해 주세요.</p>
         <form id="room-pass-form" class="inline-form" novalidate>
           <div class="inline-row">
-            <input id="room-pass-input" type="password" maxlength="30" autocomplete="new-password" placeholder="${room.hasPassword ? "새 비밀번호 (4자 이상)" : "비밀번호 (4자 이상)"}">
-            <button type="submit" class="secondary-btn small">${room.hasPassword ? "변경" : "설정"}</button>
+            <input id="room-pass-input" type="password" maxlength="30" autocomplete="new-password" placeholder="${room.hasPassword ? "새 비밀번호" : "비밀번호"}"${dis}>
+            <button type="submit" class="secondary-btn small"${dis}>${room.hasPassword ? "변경" : "설정"}</button>
           </div>
         </form>
-        ${room.hasPassword ? '<button type="button" class="text-btn" data-action="clear-room-pass">비밀번호 없애기</button>' : ""}
+        ${room.hasPassword && owner ? '<button type="button" class="text-btn" data-action="clear-room-pass">비밀번호 없애기</button>' : ""}
       </section>
 
       <section class="card">
         <h3 class="card-title">구성원 ${d.members.length}명</h3>
-        <p class="hint">못 먹는 재료·알레르기를 적어 두면, 그 재료가 든 메뉴에 ⚠ 주의 표시가 붙어요. 비슷한 말(계란=달걀, 닭=닭고기, 두부=콩)도 함께 찾아드려요.</p>
+        <p class="hint">못 먹는 재료·알레르기를 적어 두면, 그 재료가 든 메뉴에 ⚠ 주의 표시가 붙어요. 비슷한 말(계란=달걀, 닭=닭고기, 두부=콩)도 함께 찾아드려요. ${ALLERGY_NOTE}</p>
         <ul class="member-list">
           ${d.members.map((m) => `<li class="member-item">
             <div class="member-main">
@@ -1135,15 +1197,26 @@
                 <span class="member-name">${esc(m.name)}</span>
                 ${m.isMe ? '<span class="badge badge-me">나</span>' : ""}
                 ${m.role === "owner" ? '<span class="badge badge-owner">방장</span>' : ""}
+                ${m.hasPin === false ? '<span class="badge badge-type">개인 비밀번호 없음</span>' : ""}
               </div>
               <div class="avoid-row">${m.avoid.length ? m.avoid.map((t) => `<span class="avoid-chip">${esc(t)}</span>`).join("") : '<span class="muted">등록된 못 먹는 재료 없음</span>'}</div>
             </div>
-            <button type="button" class="secondary-btn small" data-action="edit-member" data-id="${m.id}">수정</button>
+            ${(m.isMe || owner) ? `<button type="button" class="secondary-btn small" data-action="edit-member" data-id="${m.id}">수정</button>` : ""}
           </li>`).join("")}
         </ul>
       </section>
 
       ${storesCardHtml()}
+
+      ${owner ? `<section class="card danger-zone">
+        <h3 class="card-title">방 삭제 (방장만)</h3>
+        <p class="hint">방을 삭제하면 식단·레시피·장보기·구성원 정보가 모두 사라지고 되돌릴 수 없어요. 정말 삭제하려면 아래에 방 코드 <strong>${esc(room.code)}</strong>를 직접 입력해 주세요.</p>
+        <label for="delete-room-code">방 코드 직접 입력</label>
+        <div class="inline-row">
+          <input id="delete-room-code" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="10" placeholder="예: ${esc(room.code)}">
+          <button type="button" class="danger-btn" data-action="delete-room">방 삭제</button>
+        </div>
+      </section>` : ""}
 
       <section class="card">
         <h3 class="card-title">앱 안내</h3>
@@ -1165,6 +1238,7 @@
     $("#sheet-backdrop").classList.remove("hidden");
     document.body.classList.add("sheet-open");
     $("#sheet").scrollTop = 0;
+    hydrateLazyPhotos($("#sheet"));
   }
   function closeSheet() {
     $("#sheet-backdrop").classList.add("hidden");
@@ -1172,6 +1246,8 @@
     document.body.classList.remove("sheet-open");
     state.sharedDetailId = null;
     state.recipePhoto = null;
+    state.recipePhotoAction = "none";
+    state.recipePhotoHadExisting = false;
     state.commentPhoto = null;
   }
 
@@ -1181,7 +1257,7 @@
     const roomBase = state.data.room.baseServings;
     openSheet(`${sheetHead(r.title)}
       <div class="sheet-body">
-        ${r.photoData ? `<img class="recipe-photo-lg" src="${esc(r.photoData)}" alt="${esc(r.title)} 완성 사진">` : ""}
+        ${lazyPhotoHtml(r.hasPhoto, `/recipes/${encodeURIComponent(r.id)}/photo`, "recipe-photo-lg", `${r.title} 완성 사진`)}
         ${r.description ? `<p class="recipe-desc">${esc(r.description)}</p>` : ""}
         <div class="recipe-meta">
           ${recipeCategoryBadgeHtml(r.category)}
@@ -1221,7 +1297,7 @@
           <span class="badge badge-factor">${factorText}</span>
           ${r.forkedFromRoomName ? `<span class="badge badge-fork">출처: ${esc(r.forkedFromRoomName)} 방</span>` : ""}
         </div>
-        ${r.photoData ? `<img class="recipe-photo-lg" src="${esc(r.photoData)}" alt="${esc(r.title)} 완성 사진">` : ""}
+        ${lazyPhotoHtml(r.hasPhoto, `/shared-recipes/${encodeURIComponent(r.id)}/photo`, "recipe-photo-lg", `${r.title} 완성 사진`)}
         ${r.description ? `<p class="recipe-desc">${esc(r.description)}</p>` : ""}
         <h4 class="sheet-sub">재료 비교 — ${esc(r.roomName)} 방 ${r.baseServings}인분 ↔ 우리 집 ${roomBase}인분</h4>
         ${ingredientTableHtml(r, roomBase, `${r.roomName} 방 ${r.baseServings}인분`)}
@@ -1235,9 +1311,10 @@
           <div id="comment-list"><p class="muted comment-empty">댓글을 불러오는 중…</p></div>
           <form id="comment-form" class="comment-form" data-id="${r.id}" novalidate>
             <div class="comment-form-row">
-              <input id="comment-input" maxlength="500" autocomplete="off" placeholder="이 레시피에 한마디 남겨 주세요 (500자 이내)" aria-label="댓글 내용">
+              <input id="comment-input" maxlength="500" autocomplete="off" placeholder="댓글을 입력해 주세요" aria-label="댓글 내용">
               <button type="submit" class="primary-btn small">댓글 등록</button>
             </div>
+            <p class="hint">댓글은 500자 이내로 입력해 주세요.</p>
             <div class="photo-pick-row">
               <label for="comment-photo" class="photo-pick-btn">📷 사진 첨부 (선택)</label>
               <input id="comment-photo" type="file" accept="image/*" class="photo-input" aria-label="댓글 사진 첨부">
@@ -1276,11 +1353,12 @@
           <span class="comment-author">${esc(c.authorName)}</span>
           <span class="badge badge-room">${esc(c.roomName)} 방</span>
           <span class="comment-time">${esc(fmtDateTimeMin(c.createdAt))}</span>
-          ${c.isMine ? `<button type="button" class="text-btn danger-text comment-del" data-action="delete-shared-comment" data-recipe-id="${recipeId}" data-id="${c.id}">삭제</button>` : ""}
+          ${(c.isMine || c.canDelete) ? `<button type="button" class="text-btn danger-text comment-del" data-action="delete-shared-comment" data-recipe-id="${recipeId}" data-id="${c.id}">삭제</button>` : ""}
         </div>
         <p class="comment-content">${esc(c.content)}</p>
-        ${c.photoData ? `<img class="comment-photo" src="${esc(c.photoData)}" alt="${esc(c.authorName)} 님의 조리 사진" loading="lazy">` : ""}
+        ${lazyPhotoHtml(c.hasPhoto, `/shared-recipes/${encodeURIComponent(recipeId)}/comments/${encodeURIComponent(c.id)}/photo`, "comment-photo", `${c.authorName} 님의 조리 사진`)}
       </li>`).join("")}</ul>`;
+    hydrateLazyPhotos(box);
   }
 
   function ingRowHtml(ing) {
@@ -1300,14 +1378,19 @@
     const categoryOptions = recipeCategories().map((c) =>
       `<option value="${esc(c)}"${c === curCategory ? " selected" : ""}>${esc(recipeCategoryLabel(c))}</option>`).join("");
     const list = r.ingredients && r.ingredients.length ? r.ingredients : [{ name: "", qty: "", unit: "" }];
-    const photo = r.photoData || null;
-    state.recipePhoto = photo;
+    const hasExistingPhoto = !!(isEdit && r.hasPhoto);
+    state.recipePhoto = null;
+    state.recipePhotoHadExisting = hasExistingPhoto;
+    state.recipePhotoAction = hasExistingPhoto ? "keep" : "none";
+    const existingPhotoHtml = hasExistingPhoto
+      ? `${lazyPhotoHtml(true, `/recipes/${encodeURIComponent(r.id)}/photo`, "photo-preview-img", "기존 완성 사진 미리보기")}<span class="photo-size">지금 사진이에요. 바꾸지 않으면 그대로 유지돼요.</span>`
+      : "";
     openSheet(`${sheetHead(isEdit ? "레시피 수정" : "새 레시피")}
       <form id="recipe-form" class="sheet-body" data-id="${isEdit ? r.id : ""}" novalidate>
         <label for="rf-title">메뉴 이름</label>
         <input id="rf-title" name="title" maxlength="50" value="${esc(r.title)}" placeholder="예: 떡볶이" required>
         <label for="rf-desc">한 줄 설명 (선택)</label>
-        <input id="rf-desc" name="description" maxlength="200" value="${esc(r.description)}" placeholder="예: 아이들이 좋아하는 간식">
+        <input id="rf-desc" name="description" maxlength="200" value="${esc(r.description)}" placeholder="예: 아이들 간식">
         <label for="rf-category">음식 분류</label>
         <select id="rf-category" name="category">${categoryOptions}</select>
         <label for="rf-servings">원래 기준 인분</label>
@@ -1322,10 +1405,10 @@
           <div class="photo-pick-row">
             <label for="rf-photo" class="photo-pick-btn">📷 사진 선택</label>
             <input id="rf-photo" type="file" accept="image/*" class="photo-input" aria-label="완성 사진 선택">
-            <button type="button" id="rf-photo-clear" class="secondary-btn small${photo ? "" : " hidden"}" data-action="remove-recipe-photo">사진 빼기</button>
+            <button type="button" id="rf-photo-clear" class="secondary-btn small${hasExistingPhoto ? "" : " hidden"}" data-action="remove-recipe-photo">사진 빼기</button>
           </div>
           <p class="hint">사진은 고르는 순간 긴 변 900px 이하로 자동 압축돼요. 동영상은 올릴 수 없어요.</p>
-          <div id="rf-photo-preview" class="photo-preview-box${photo ? "" : " hidden"}">${photo ? photoPreviewInner(photo, "완성 사진 미리보기") : ""}</div>
+          <div id="rf-photo-preview" class="photo-preview-box${hasExistingPhoto ? "" : " hidden"}">${existingPhotoHtml}</div>
         </div>
         <label for="rf-steps">조리 순서 (선택)</label>
         <textarea id="rf-steps" name="steps" rows="5" maxlength="2000" placeholder="1. …&#10;2. …">${esc(r.steps)}</textarea>
@@ -1340,9 +1423,9 @@
     openSheet(`${sheetHead("먹고 싶은 메뉴 제안")}
       <form id="propose-form" class="sheet-body" novalidate>
         <label for="prop-title">먹고 싶은 메뉴 이름</label>
-        <input id="prop-title" maxlength="50" placeholder="예: 떡볶이, 삼겹살 구이" required>
+        <input id="prop-title" maxlength="50" placeholder="예: 떡볶이, 삼겹살" required>
         <label for="prop-desc">한 줄 설명 (선택)</label>
-        <input id="prop-desc" maxlength="200" placeholder="예: 아이들이 좋아하는 간식 메뉴">
+        <input id="prop-desc" maxlength="200" placeholder="예: 아이들 간식 메뉴">
         <label for="prop-servings">기준 인분 <span class="label-sub">— 재료를 적었다면 그 재료의 기준</span></label>
         <div class="num-row"><input id="prop-servings" type="number" inputmode="numeric" min="1" max="30" step="1" value="4" required><span>인분</span></div>
         <label for="prop-ingredients">재료 (선택, 한 줄에 하나)</label>
@@ -1372,18 +1455,71 @@
   function openEditMemberSheet(memberId) {
     const m = state.data.members.find((x) => x.id === memberId);
     if (!m) return;
+    const owner = isOwner();
+    if (!m.isMe && !owner) { toast("구성원 정보는 본인 또는 방장만 고칠 수 있어요.", "err"); return; }
+    const pinSection = m.isMe ? `
+      <div class="sheet-divider">
+        <h4 class="sheet-sub">내 개인 비밀번호 바꾸기</h4>
+        <form id="member-pin-form" data-id="${m.id}" novalidate>
+          <label for="mf-current-pin">지금 개인 비밀번호 (숫자 4자리)</label>
+          <input id="mf-current-pin" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="current-password" required>
+          <label for="mf-new-pin">새 개인 비밀번호 (숫자 4자리)</label>
+          <input id="mf-new-pin" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="new-password" required>
+          <p class="hint">잊어버리면 방장에게 초기화를 요청해 주세요.</p>
+          <button type="submit" class="secondary-btn">개인 비밀번호 변경</button>
+        </form>
+      </div>` : "";
+    const ownerSection = owner ? `
+      <div class="sheet-divider">
+        <h4 class="sheet-sub">방장 관리</h4>
+        <p class="hint">${m.hasPin === false ? "이 구성원은 아직 개인 비밀번호가 없어요. " : ""}개인 비밀번호를 잊어버렸으면 초기화해 주세요.</p>
+        <div class="btn-row">
+          <button type="button" class="secondary-btn small" data-action="reset-member-pin" data-id="${m.id}">개인 비밀번호 초기화</button>
+          ${m.isMe ? "" : `<button type="button" class="danger-btn" data-action="kick-member" data-id="${m.id}">구성원 내보내기</button>`}
+        </div>
+      </div>` : "";
     openSheet(`${sheetHead(`${m.name} 구성원 수정`)}
-      <form id="member-form" class="sheet-body" data-id="${m.id}" novalidate>
+      <div class="sheet-body">
+      <form id="member-form" data-id="${m.id}" novalidate>
         <label for="mf-name">이름</label>
         <input id="mf-name" maxlength="20" value="${esc(m.name)}" required>
         <label for="mf-avoid">못 먹는 재료·알레르기 (쉼표로 구분)</label>
-        <input id="mf-avoid" maxlength="200" value="${esc(m.avoid.join(", "))}" placeholder="예: 땅콩, 새우, 오이, 돼지고기">
-        <p class="hint">이 재료가 든 메뉴에는 ⚠ 주의 표시가 붙어요. 비슷한 말(계란=달걀, 닭=닭고기, 두부=콩)도 함께 찾아드려요.</p>
+        <input id="mf-avoid" maxlength="200" value="${esc(m.avoid.join(", "))}" placeholder="예: 땅콩, 새우, 오이">
+        <p class="hint">이 재료가 든 메뉴에는 ⚠ 주의 표시가 붙어요. 비슷한 말(계란=달걀, 닭=닭고기, 두부=콩)도 함께 찾아드려요. ${ALLERGY_NOTE}</p>
         <div class="sheet-actions">
           <button type="button" class="secondary-btn" data-action="close-sheet">취소</button>
           <button type="submit" class="primary-btn">저장</button>
         </div>
-      </form>`);
+      </form>
+      ${pinSection}
+      ${ownerSection}
+      </div>`);
+  }
+
+  function openStorePickerSheet(itemId) {
+    const d = state.data;
+    const it = d.shopping.find((x) => x.id === itemId);
+    if (!it) return;
+    const autoRecs = d.stores.filter((s) => !s.categories.length || s.categories.includes(it.category));
+    const autoRow = `<button type="button" class="pick-item" data-action="pick-item-store" data-id="${it.id}" data-store-id="">
+        <span class="pick-main">
+          <span class="pick-title">${autoRecs.length ? "자동 추천으로 두기" : "구매처 자동 (추천 없음)"}</span>
+          <span class="pick-meta">${autoRecs.length ? `자동 추천: ${esc(autoRecs[0].name)}${autoRecs.length > 1 ? ` 외 ${autoRecs.length - 1}곳` : ""}` : "주력 품목에 맞는 단골 가게가 없어요"}</span>
+        </span>
+        ${!it.storeId ? '<span class="badge badge-me">지금 선택</span>' : ""}
+      </button>`;
+    const rows = d.stores.map((s) => `<button type="button" class="pick-item" data-action="pick-item-store" data-id="${it.id}" data-store-id="${s.id}">
+        <span class="pick-main">
+          <span class="pick-title">${esc(s.name)}</span>
+          <span class="pick-meta">${esc(s.typeLabel)}${s.address ? ` · ${esc(s.address)}` : ""}</span>
+        </span>
+        ${it.storeId === s.id ? '<span class="badge badge-me">지금 선택</span>' : ""}
+      </button>`).join("");
+    openSheet(`${sheetHead("구매처 고르기")}
+      <div class="sheet-body">
+        <p class="sheet-lead"><strong>${esc(it.name)}</strong> <span class="muted">${esc(qtyLabel(it))}</span></p>
+        <div class="pick-list">${autoRow}${rows}</div>
+      </div>`);
   }
 
   function openPriceSheet(itemId) {
@@ -1392,7 +1528,8 @@
     if (!it) { closeSheet(); return; }
     const stores = d.stores;
     const autoRec = !it.storeId ? (recommendStores(it, stores)[0] || null) : null;
-    const storeOpts = stores.map((s) => `<option value="${s.id}"${it.storeId === s.id ? " selected" : ""}>${esc(s.name)} (${esc(s.typeLabel)})</option>`).join("");
+    const storeOpts = stores.map((s) => `<option value="${s.id}"${it.storeId === s.id ? " selected" : ""}>${esc(s.name)}</option>`).join("");
+    const designatedStore = it.storeId ? stores.find((s) => s.id === it.storeId) : null;
     const lp = it.lastPurchase;
     const last = lp
       ? `<p class="recent-purchase">최근 구매: ${lp.storeName ? `${esc(lp.storeName)} ` : ""}${won(lp.price)}${lp.quantityLabel ? ` / ${esc(lp.quantityLabel)}` : ""} · ${fmtDateTime(lp.recordedAt)}</p>`
@@ -1406,12 +1543,13 @@
         <label for="pf-paid">실제 구매 가격 (원) <span class="label-sub">— 구매했을 때만</span></label>
         <input id="pf-paid" type="number" inputmode="numeric" min="0" step="100" value="${it.purchasedPrice ?? ""}" placeholder="구매 후 입력">
         <label for="pf-note">단위 메모 (선택)</label>
-        <input id="pf-note" maxlength="20" value="${esc(it.unitNote)}" placeholder="예: 1kg, 30구 1판, 2L 1병">
+        <input id="pf-note" maxlength="20" value="${esc(it.unitNote)}" placeholder="예: 1kg, 30구 1판">
         <label for="pf-store">구매처 (단골 가게)</label>
         <select id="pf-store">
-          <option value="">선택 안 함${autoRec ? ` (자동 추천: ${esc(autoRec.name)})` : ""}</option>
+          <option value="">${autoRec ? "선택 안 함 (자동 추천)" : "선택 안 함"}</option>
           ${storeOpts}
         </select>
+        ${designatedStore ? `<p class="hint">지금 지정된 구매처: ${esc(designatedStore.name)}</p>` : autoRec ? `<p class="hint">자동 추천 구매처: ${esc(autoRec.name)}</p>` : ""}
         <label class="check-label"><input id="pf-bought" type="checkbox"${it.status === "bought" ? " checked" : ""}> 구매 완료로 표시</label>
         <p class="hint">저장한 실제 구매가와 구매처는 ‘최근 구매가’로 기억해 두었다가, 다음에 같은 재료가 장보기에 생기면 예상 가격과 구매처로 자동으로 불러와요.</p>
         <div class="sheet-actions">
@@ -1473,7 +1611,7 @@
     openSheet(`${sheetHead(isEdit ? "단골 가게 수정" : "단골 가게 추가")}
       <form id="store-form" class="sheet-body" data-id="${isEdit ? s.id : ""}" novalidate>
         <label for="store-name">가게 이름</label>
-        <input id="store-name" maxlength="30" value="${esc(s.name)}" placeholder="예: 서종시장, 하나로마트 서종점" required>
+        <input id="store-name" maxlength="30" value="${esc(s.name)}" placeholder="예: 서종시장, 하나로마트" required>
         <label for="store-type">유형</label>
         <select id="store-type">${typeOpts}</select>
         <fieldset class="chip-fieldset">
@@ -1481,11 +1619,11 @@
           <div class="check-chips">${catBoxes}</div>
         </fieldset>
         <label for="store-hours">영업시간 (선택)</label>
-        <input id="store-hours" maxlength="60" value="${esc(s.hours)}" placeholder="예: 매일 08:00~21:00, 둘째·넷째 일요일 휴무">
+        <input id="store-hours" maxlength="60" value="${esc(s.hours)}" placeholder="예: 매일 08:00~21:00">
         <label for="store-address">주소 (선택)</label>
-        <input id="store-address" maxlength="100" value="${esc(s.address)}" placeholder="예: 경기 양평군 서종면 …">
+        <input id="store-address" maxlength="100" value="${esc(s.address)}" placeholder="예: 양평군 서종면 …">
         <label for="store-memo">메모 (선택)</label>
-        <input id="store-memo" maxlength="100" value="${esc(s.memo)}" placeholder="예: 주차 가능, 카드만, 새벽 배송 없음">
+        <input id="store-memo" maxlength="100" value="${esc(s.memo)}" placeholder="예: 주차 가능, 카드만">
         <div class="sheet-actions">
           <button type="button" class="secondary-btn" data-action="close-sheet">취소</button>
           <button type="submit" class="primary-btn">${isEdit ? "수정 저장" : "등록"}</button>
@@ -1502,7 +1640,7 @@
         <button type="button" class="secondary-btn small" data-action="copy-code">코드 복사</button>
         <button type="button" class="secondary-btn small" data-action="copy-invite">초대 문구 복사</button>
       </div>
-      <p class="hint">‘방 들어가기’에서 방 코드와 이름을 입력하면 가족이 함께 식단을 짜고 투표할 수 있어요.</p>
+      <p class="hint">초대 문구를 복사해 가족에게 보내면, 링크를 열어 이름과 내 개인 비밀번호(숫자 4자리)를 정하고 바로 들어올 수 있어요.</p>
       <button type="button" class="primary-btn" data-action="close-sheet">시작하기</button>
     </div>`);
   }
@@ -1550,7 +1688,8 @@
       if (code.length !== 6) throw new UserError("방 코드는 영문·숫자 6자리예요. 방장에게 받은 코드를 확인해 주세요.");
       const name = $("#join-name").value.trim();
       if (!name) throw new UserError("내 이름을 입력해 주세요.");
-      const payload = { code, name };
+      const pin = readPin("#join-pin", "내 개인 비밀번호");
+      const payload = { code, name, pin };
       const pw = $("#join-password").value;
       if (pw) payload.password = pw;
       const avoid = parseAvoidInput($("#join-avoid").value);
@@ -1572,7 +1711,8 @@
       if (!Number.isInteger(baseServings) || baseServings < 1 || baseServings > 30) throw new UserError("기준 인분은 1~30 사이 숫자로 입력해 주세요.");
       const name = $("#create-name").value.trim();
       if (!name) throw new UserError("내 이름을 입력해 주세요.");
-      const payload = { roomName, baseServings, name };
+      const pin = readPin("#create-pin", "내 개인 비밀번호");
+      const payload = { roomName, baseServings, name, pin };
       const region = $("#create-region").value.trim();
       if (region) payload.region = region;
       const pw = $("#create-password").value;
@@ -1598,7 +1738,7 @@
       const { items, bad } = parseIngredientLines($("#prop-ingredients").value);
       if (bad.length) throw new UserError(`재료 줄을 알아보지 못했어요: “${bad[0]}” — ‘재료명 수량 단위’ 형식으로 적어 주세요. (예: 떡 400 g)`);
       const res = await api("POST", "/recipes", { title, description, baseServings, ingredients: items, steps: "" });
-      try { await api("POST", `/recipes/${res.recipe.id}/vote`, {}); } catch { /* 투표 실패해도 제안은 유지 */ }
+      try { await api("POST", `/recipes/${res.recipe.id}/vote`, { weekStart: state.data.weekStart }); } catch { /* 투표 실패해도 제안은 유지 */ }
       closeSheet();
       await refresh();
       toast(`‘${title}’ 메뉴를 후보에 올리고 ♥ 투표했어요.`);
@@ -1615,9 +1755,16 @@
       const ingredients = collectIngredients(form);
       const steps = form.querySelector('[name="steps"]').value.trim();
       if (state.photoBusy) await state.photoBusy;
-      const payload = { title, description, category, baseServings, ingredients, steps, photoData: state.recipePhoto || null };
-      if (id) await api("PATCH", `/recipes/${id}`, payload);
-      else await api("POST", "/recipes", payload);
+      const payload = { title, description, category, baseServings, ingredients, steps };
+      if (state.recipePhotoAction === "replace" && state.recipePhoto) payload.photoData = state.recipePhoto;
+      else if (state.recipePhotoAction === "remove") payload.photoData = null;
+      else if (!id) payload.photoData = null;
+      // 기존 사진을 바꾸지 않았으면 photoData를 보내지 않아 기존 사진이 유지됩니다.
+      if (id) {
+        await api("PATCH", `/recipes/${id}`, payload);
+        photoCache.delete(`/recipes/${id}/photo`);
+        photoCache.delete(`/shared-recipes/${id}/photo`);
+      } else await api("POST", "/recipes", payload);
       closeSheet();
       await refresh();
       toast(id ? "레시피를 수정했어요." : "새 레시피를 추가했어요.");
@@ -1654,6 +1801,17 @@
       closeSheet();
       await refresh();
       toast("구성원 정보를 저장했어요.");
+    },
+
+    "member-pin-form": async (form) => {
+      const id = form.dataset.id;
+      const currentPin = readPin("#mf-current-pin", "지금 개인 비밀번호");
+      const pin = readPin("#mf-new-pin", "새 개인 비밀번호");
+      if (pin === currentPin) throw new UserError("새 개인 비밀번호는 지금 번호와 다르게 정해 주세요.");
+      await api("PATCH", `/members/${id}`, { pin, currentPin });
+      closeSheet();
+      await refresh();
+      toast("내 개인 비밀번호를 바꿨어요. 다음 입장 때 새 번호를 입력해 주세요.");
     },
 
     "manual-shop-form": async () => {
@@ -1832,7 +1990,7 @@
       }
       case "copy-invite": {
         const r = state.data.room;
-        const text = `[우리집 식탁] ‘${r.name}’에 초대해요!\n방 코드: ${r.code}\n${location.origin}`;
+        const text = `[우리집 식탁] ‘${r.name}’에 초대해요!\n아래 링크를 열어 이름과 내 개인 비밀번호(숫자 4자리)를 정하면 들어올 수 있어요.\n${inviteUrl(r.code)}\n방 코드: ${r.code}`;
         const ok = await copyText(text);
         toast(ok ? "초대 문구를 복사했어요. 가족에게 붙여 넣어 보내세요." : "복사하지 못했어요.", ok ? "ok" : "err");
         return;
@@ -1935,6 +2093,7 @@
         if (!window.confirm("이 댓글을 삭제할까요?")) return;
         await attempt(async () => {
           await api("DELETE", `/shared-recipes/${recipeId}/comments/${commentId}`);
+          photoCache.delete(`/shared-recipes/${recipeId}/comments/${commentId}/photo`);
           if (state.sharedDetailId === recipeId) {
             const res = await api("GET", `/shared-recipes/${recipeId}/comments`);
             renderSharedComments(recipeId, res.comments || []);
@@ -1947,10 +2106,90 @@
 
       case "toggle-vote":
         await attempt(async () => {
-          await api("POST", `/recipes/${el.dataset.id}/vote`, {});
+          await api("POST", `/recipes/${el.dataset.id}/vote`, { weekStart: state.data.weekStart });
           await refresh();
         });
         return;
+
+      case "copy-previous-week": {
+        if (!window.confirm("바로 앞 주의 식단을 지금 보고 있는 주로 복사할까요?")) return;
+        await attempt(async () => {
+          const res = await api("POST", "/meal-plans/copy-previous-week", { weekStart: state.data.weekStart });
+          await refresh();
+          const n = res && (res.copied ?? res.copiedCount ?? res.count ?? res.added);
+          toast(typeof n === "number" ? `지난주 식단 ${n}개를 복사했어요.` : "지난주 식단을 복사했어요.");
+        });
+        return;
+      }
+
+      case "share-shopping": {
+        const d = state.data;
+        const todo = d.shopping.filter((it) => it.status === "todo");
+        if (!todo.length) { toast("공유할 ‘살 것’ 항목이 없어요.", "err"); return; }
+        const lines = todo.map((it) => {
+          const designated = it.storeId ? d.stores.find((x) => x.id === it.storeId) : null;
+          const auto = d.stores.filter((x) => !x.categories.length || x.categories.includes(it.category))[0];
+          const store = designated || auto || null;
+          const qty = qtyLabel(it);
+          const parts = [`- ${it.name}${qty ? ` ${qty}` : ""}${it.unitNote ? ` (${it.unitNote})` : ""}`];
+          if (it.estimatedPrice !== null && it.estimatedPrice !== undefined) parts.push(`예상 ${won(it.estimatedPrice)}`);
+          if (store) parts.push(store.name);
+          return parts.join(" · ");
+        });
+        const text = `[우리집 식탁] ${d.room.name} 장보기 (${weekLabel(d.weekStart)})\n살 것 ${todo.length}개\n${lines.join("\n")}`;
+        if (navigator.share) {
+          try { await navigator.share({ title: "우리집 식탁 장보기", text }); }
+          catch (err) { if (!err || err.name !== "AbortError") toast("공유하지 못했어요. 다시 시도해 주세요.", "err"); }
+        } else {
+          const ok = await copyText(text);
+          toast(ok ? "장보기 목록을 복사했어요. 가족에게 붙여 넣어 보내세요." : "복사하지 못했어요.", ok ? "ok" : "err");
+        }
+        return;
+      }
+
+      case "reset-member-pin": {
+        const m = state.data.members.find((x) => x.id === el.dataset.id);
+        if (!m) return;
+        if (!window.confirm(`‘${m.name}’ 님의 개인 비밀번호를 초기화할까요?`)) return;
+        await attempt(async () => {
+          await api("PATCH", `/members/${m.id}`, { resetPin: true });
+          closeSheet();
+          await refresh();
+          toast(`‘${m.name}’ 님의 개인 비밀번호를 초기화했어요. 본인에게 알려 주세요.`);
+        });
+        return;
+      }
+
+      case "kick-member": {
+        const m = state.data.members.find((x) => x.id === el.dataset.id);
+        if (!m) return;
+        if (!window.confirm(`‘${m.name}’ 님을 방에서 내보낼까요?\n내보낸 뒤에는 다시 초대해야 들어올 수 있어요.`)) return;
+        await attempt(async () => {
+          await api("DELETE", `/members/${m.id}`);
+          closeSheet();
+          await refresh();
+          toast(`‘${m.name}’ 님을 내보냈어요.`);
+        });
+        return;
+      }
+
+      case "delete-room": {
+        const room = state.data.room;
+        const confirmCode = normalizeCodeInput($("#delete-room-code") ? $("#delete-room-code").value : "");
+        if (confirmCode !== room.code) { toast(`방을 삭제하려면 방 코드 ${room.code}를 정확히 입력해 주세요.`, "err"); return; }
+        if (!window.confirm(`‘${room.name}’ 방을 정말 삭제할까요?\n식단·레시피·장보기·구성원 정보가 모두 사라지고 되돌릴 수 없어요.`)) return;
+        await attempt(async () => {
+          await api("DELETE", "/room", { confirmCode });
+          localStorage.removeItem("fmb_last_code");
+          photoCache.clear();
+          state.authTab = "create";
+          showAuth();
+          if ($("#join-code")) $("#join-code").value = "";
+          state.previewCode = null;
+          toast("방을 삭제했어요.");
+        });
+        return;
+      }
 
       case "open-propose":
         openProposeSheet();
@@ -1972,6 +2211,8 @@
         if (!window.confirm(`‘${r.title}’ 메뉴를 삭제할까요?\n이번 주 식단과 투표에서도 함께 빠져요.`)) return;
         await attempt(async () => {
           await api("DELETE", `/recipes/${r.id}`);
+          photoCache.delete(`/recipes/${r.id}/photo`);
+          photoCache.delete(`/shared-recipes/${r.id}/photo`);
           closeSheet();
           await refresh();
           toast("메뉴를 삭제했어요.");
@@ -2002,7 +2243,12 @@
       }
 
       case "remove-recipe-photo": {
-        setRecipePhoto(null);
+        state.recipePhoto = null;
+        state.recipePhotoAction = state.recipePhotoHadExisting ? "remove" : "none";
+        const box = $("#rf-photo-preview");
+        if (box) { box.classList.add("hidden"); box.innerHTML = ""; }
+        const clearBtn = $("#rf-photo-clear");
+        if (clearBtn) clearBtn.classList.add("hidden");
         const input = $("#rf-photo");
         if (input) input.value = "";
         return;
@@ -2063,6 +2309,21 @@
           await api("DELETE", `/shopping/items/${el.dataset.id}`);
           await refresh();
           toast("항목을 지웠어요.");
+        });
+        return;
+      }
+
+      case "open-store-picker":
+        openStorePickerSheet(el.dataset.id);
+        return;
+
+      case "pick-item-store": {
+        const storeId = el.dataset.storeId || null;
+        await attempt(async () => {
+          await api("PATCH", `/shopping/items/${el.dataset.id}`, { storeId });
+          closeSheet();
+          await refresh();
+          toast(storeId ? "구매처를 지정했어요." : "구매처 지정을 풀었어요.");
         });
         return;
       }
@@ -2193,7 +2454,18 @@
         } catch (err) {
           if (!document.body.contains(el)) return;
           // 실패하면 이전 사진 상태로 되돌린다
-          if (isRecipe) setRecipePhoto(state.recipePhoto);
+          if (isRecipe && state.recipePhotoAction === "keep" && state.recipePhotoHadExisting) {
+            const form = $("#recipe-form");
+            const rid = form ? form.dataset.id : "";
+            const pbox = $("#rf-photo-preview");
+            if (pbox && rid) {
+              pbox.classList.remove("hidden");
+              pbox.innerHTML = `${lazyPhotoHtml(true, `/recipes/${encodeURIComponent(rid)}/photo`, "photo-preview-img", "기존 완성 사진 미리보기")}<span class="photo-size">지금 사진이에요. 바꾸지 않으면 그대로 유지돼요.</span>`;
+              hydrateLazyPhotos(pbox);
+            }
+            const cbtn = $("#rf-photo-clear");
+            if (cbtn) cbtn.classList.remove("hidden");
+          } else if (isRecipe) setRecipePhoto(state.recipePhoto);
           else setCommentPhoto(state.commentPhoto);
           toast(err instanceof UserError ? err.message : "사진을 처리하지 못했어요. 다른 사진으로 시도해 주세요.", "err");
         } finally {
@@ -2201,15 +2473,6 @@
           el.value = "";
         }
       })();
-      return;
-    }
-    if (el.matches && el.matches('select[data-action="item-store"]')) {
-      const storeId = el.value || null;
-      await attempt(async () => {
-        await api("PATCH", `/shopping/items/${el.dataset.id}`, { storeId });
-        await refresh();
-        toast(storeId ? "구매처를 지정했어요." : "구매처 지정을 풀었어요.");
-      });
       return;
     }
   });
@@ -2225,7 +2488,7 @@
       const res = await api("GET", `/room-preview?code=${encodeURIComponent(code)}`);
       if (state.previewCode !== code) return;
       box.className = "room-preview";
-      box.innerHTML = `🏠 <strong>${esc(res.name)}</strong> · 구성원 ${res.memberCount}명 ${res.hasPassword ? "· 🔒 비밀번호 필요" : "· 비밀번호 없음"}`;
+      box.innerHTML = `🏠 <strong>방을 찾았어요</strong> · 구성원 ${res.memberCount}명 ${res.hasPassword ? "· 🔒 방 비밀번호 필요" : "· 방 비밀번호 없음"}`;
       box.classList.remove("hidden");
       $("#join-pass-wrap").classList.toggle("hidden", !res.hasPassword);
       $("#join-password").required = !!res.hasPassword;
@@ -2258,7 +2521,7 @@
     if (el.id === "recipe-search") {
       state.recipeQuery = el.value;
       const box = $("#recipe-list");
-      if (box) box.innerHTML = recipeCardsHtml();
+      if (box) { box.innerHTML = recipeCardsHtml(); hydrateLazyPhotos(box); }
       return;
     }
     if (el.id === "plaza-search") {
@@ -2277,18 +2540,40 @@
   // ============================================================
   // 시작
   // ============================================================
+  function registerHomeScreenInstall() {
+    if (!("serviceWorker" in navigator)) return;
+    navigator.serviceWorker.register("/sw.js").catch(() => { /* 설치 없이도 그대로 쓸 수 있어요 */ });
+  }
+
   async function boot() {
-    state.authTab = "join";
-    renderAuthTabs();
+    registerHomeScreenInstall();
+    const inviteCode = normalizeCodeInput(new URLSearchParams(location.search).get("code") || "");
+    const hasInvite = inviteCode.length === 6;
     const lastCode = localStorage.getItem("fmb_last_code");
-    if (lastCode && $("#join-code")) $("#join-code").value = lastCode;
+    // 신규 방문자는 '새 방 만들기'가 기본, 초대 링크나 저장된 코드가 있으면 '방 들어가기'
+    state.authTab = hasInvite || lastCode ? "join" : "create";
+    renderAuthTabs();
+    const fillCode = hasInvite ? inviteCode : lastCode;
+    if (fillCode && $("#join-code")) $("#join-code").value = fillCode;
     try {
       await loadState();
+      if (hasInvite && state.data.room.code !== inviteCode) {
+        // 다른 방 초대 링크로 온 경우 입장 화면에서 그 방으로 들어갈 수 있게 보여 준다
+        state.authTab = "join";
+        showAuth();
+        if ($("#join-code")) $("#join-code").value = inviteCode;
+        loadPreview(inviteCode);
+        return;
+      }
       state.view = "app";
       renderRoot();
     } catch (e) {
       state.view = "auth";
       renderRoot();
+      if (hasInvite) {
+        if ($("#join-code")) $("#join-code").value = inviteCode;
+        loadPreview(inviteCode);
+      }
     }
   }
 

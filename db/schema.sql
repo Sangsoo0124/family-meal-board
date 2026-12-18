@@ -14,7 +14,8 @@ CREATE TABLE IF NOT EXISTS rooms (
   pass_iterations INTEGER,
   fail_count INTEGER NOT NULL DEFAULT 0,
   locked_until TEXT,
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  last_active_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS members (
@@ -26,6 +27,11 @@ CREATE TABLE IF NOT EXISTS members (
   avoid TEXT NOT NULL DEFAULT '[]',       -- JSON 배열: 못 먹는 재료/알레르기 태그
   created_at TEXT NOT NULL,
   last_active_at TEXT,
+  pin_salt TEXT,                          -- 개인 비밀번호(숫자 4자리) 해시 재료
+  pin_hash TEXT,
+  pin_iterations INTEGER,
+  pin_fail_count INTEGER NOT NULL DEFAULT 0,
+  pin_locked_until TEXT,
   UNIQUE (room_id, name_norm)
 );
 
@@ -75,8 +81,9 @@ CREATE TABLE IF NOT EXISTS menu_votes (
   room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
   recipe_id TEXT NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
   member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+  week_start TEXT NOT NULL DEFAULT '',    -- 투표한 주(월요일). 주가 바뀌면 표가 새로 시작된다
   created_at TEXT NOT NULL,
-  UNIQUE (recipe_id, member_id)
+  UNIQUE (recipe_id, member_id, week_start)
 );
 
 CREATE TABLE IF NOT EXISTS meal_plans (
@@ -126,7 +133,9 @@ CREATE TABLE IF NOT EXISTS shopping_items (
   store_id TEXT REFERENCES stores(id) ON DELETE SET NULL, -- 지정한 단골 구매처
   created_by TEXT,
   created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  manual_qty REAL,                        -- 수동으로 더한 양(자동 합산과 합쳐진 항목)
+  auto_qty REAL                           -- 자동 합산으로 들어온 양
 );
 
 CREATE TABLE IF NOT EXISTS price_history (
@@ -138,7 +147,16 @@ CREATE TABLE IF NOT EXISTS price_history (
   store_name TEXT NOT NULL DEFAULT '',
   price INTEGER NOT NULL,                  -- 실제 구매가(또는 저장한 가격), 원 단위
   quantity_label TEXT NOT NULL DEFAULT '', -- 예: "1kg", "30구 1판", "600g"
-  recorded_at TEXT NOT NULL
+  recorded_at TEXT NOT NULL,
+  shopping_item_id TEXT                   -- 어느 장보기 항목에서 기록됐는지
+);
+
+-- 접속 주소(해시) 기준 속도 제한 기록. 원본 주소는 저장하지 않는다.
+CREATE TABLE IF NOT EXISTS rate_limits (
+  key TEXT PRIMARY KEY,
+  count INTEGER NOT NULL DEFAULT 0,
+  window_start INTEGER NOT NULL,
+  updated_at TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_members_room ON members(room_id);
@@ -154,3 +172,6 @@ CREATE INDEX IF NOT EXISTS idx_shopping_store ON shopping_items(store_id);
 CREATE INDEX IF NOT EXISTS idx_price_history_lookup ON price_history(room_id, item_name_norm, recorded_at);
 CREATE INDEX IF NOT EXISTS idx_recipes_shared ON recipes(is_shared, shared_at);
 CREATE INDEX IF NOT EXISTS idx_recipe_comments_recipe ON recipe_comments(recipe_id, created_at);
+-- menu_votes.week_start 인덱스는 기존 데이터베이스 보강(ensureShareSchema)에서 만든다.
+-- (예전 데이터베이스에는 week_start 컬럼이 아직 없어 여기서 만들면 마이그레이션이 실패한다.)
+CREATE INDEX IF NOT EXISTS idx_rate_limits_window ON rate_limits(window_start);
