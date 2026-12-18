@@ -2,14 +2,12 @@ name = "family-meal-board"
 pages_build_output_dir = "public"
 compatibility_date = "2025-03-01"
 
-# 1) `npx wrangler d1 create family-meal-db` 로 D1 데이터베이스를 만든 뒤
-#    출력되는 database_id 를 아래 값 대신 넣어 주세요. (README 참고)
-# 2) 로컬 개발은 `npm run dev` (wrangler pages dev public --d1 DB=family-meal-db) 로
-#    database_id 없이도 돌아갑니다.
+# 운영 D1 데이터베이스 family-meal-db 의 실제 database_id 입니다.
+# 로컬 개발은 `npm run dev` (wrangler pages dev public) 로 실행합니다.
 [[d1_databases]]
 binding = "DB"
 database_name = "family-meal-db"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_id = "9c942d7f-0569-4f7e-a876-30747e89ef24"
 
 # 선택: 카카오 로컬 API 키 (주변 마트·전통시장 검색)
 # Pages 프로젝트 설정 > 환경 변수(또는 Secret)에 KAKAO_REST_API_KEY 를 넣으면 활성화됩니다.
