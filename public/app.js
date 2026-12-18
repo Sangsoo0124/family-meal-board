@@ -54,9 +54,34 @@
   const SLOT_LABEL = { breakfast: "아침", lunch: "점심", dinner: "저녁" };
   const DAYS = ["월", "화", "수", "목", "금", "토", "일"];
   const UNIT_PRICE_DEFAULTS = { g: "100g당", ml: "100ml당", ea: "1개당" };
+  const DEFAULT_RECIPE_CATEGORIES = ["한식", "중식", "일식", "양식", "분식·간식", "캠핑·야외", "기타"];
+  const RECIPE_CATEGORY_ICON = { "캠핑·야외": "🏕️" };
 
   class UserError extends Error {}
   class ApiError extends Error { constructor(message, status) { super(message); this.status = status; } }
+
+  // 레시피 음식 분류 도우미 (허용 목록은 서버 /api/state 의 recipeCategories 와 같다)
+  function recipeCategories() {
+    const list = state.data && state.data.recipeCategories;
+    return Array.isArray(list) && list.length ? list : DEFAULT_RECIPE_CATEGORIES;
+  }
+  function recipeCategoryOf(r) {
+    const c = r && r.category;
+    return recipeCategories().includes(c) ? c : "한식";
+  }
+  function recipeCategoryLabel(c) {
+    return RECIPE_CATEGORY_ICON[c] ? `${RECIPE_CATEGORY_ICON[c]} ${c}` : c;
+  }
+  function recipeCategoryBadgeHtml(category) {
+    const c = recipeCategories().includes(category) ? category : "한식";
+    return `<span class="badge badge-category${c === "캠핑·야외" ? " camp" : ""}">${esc(recipeCategoryLabel(c))}</span>`;
+  }
+  function categoryChipsHtml(selected, target) {
+    const cats = ["전체", ...recipeCategories()];
+    const active = cats.includes(selected) ? selected : "전체";
+    return `<div class="category-chips" role="group" aria-label="음식 분류 필터">${cats.map((c) =>
+      `<button type="button" class="category-chip${active === c ? " active" : ""}" data-action="recipe-category" data-target="${target}" data-category="${esc(c)}" aria-pressed="${active === c}">${esc(c === "전체" ? "전체" : recipeCategoryLabel(c))}</button>`).join("")}</div>`;
+  }
 
   const state = {
     view: "auth",        // auth | app
@@ -65,8 +90,10 @@
     data: null,
     quickSlot: "dinner",
     recipeQuery: "",
+    recipeCategory: "전체", // 우리 집 레시피 분류 필터
     recipesView: "mine", // mine | plaza
     plazaQuery: "",
+    plazaCategory: "전체", // 모두의 레시피 분류 필터
     plazaSort: "latest", // latest | comments
     plaza: null,          // null = 아직 안 불러옴
     plazaTotal: 0,
@@ -277,6 +304,8 @@
     state.plaza = null;
     state.plazaStale = true;
     state.recipesView = "mine";
+    state.recipeCategory = "전체";
+    state.plazaCategory = "전체";
     closeSheet();
     renderRoot();
   }
@@ -457,6 +486,7 @@
             <option value="comments"${state.plazaSort === "comments" ? " selected" : ""}>댓글 많은 순</option>
           </select>
         </div>
+        ${categoryChipsHtml(state.plazaCategory, "plaza")}
         <div id="plaza-list">${plazaCardsHtml()}</div>
         <p class="hint center">공유된 레시피는 출처 방 이름과 함께 보여요. 가져온 레시피는 우리 방에서 자유롭게 고칠 수 있어요.</p>`;
     }
@@ -467,6 +497,7 @@
         <input id="recipe-search" type="search" maxlength="30" placeholder="메뉴 이름·재료로 찾기" value="${esc(state.recipeQuery)}" aria-label="레시피 검색">
         <button type="button" class="primary-btn small" data-action="open-recipe-form">＋ 새 레시피</button>
       </div>
+      ${categoryChipsHtml(state.recipeCategory, "mine")}
       <div id="recipe-list">${recipeCardsHtml()}</div>
       <p class="hint center">총 ${d.recipes.length}개 메뉴 · 기준 인분은 가족·설정 탭에서 바꿀 수 있어요.</p>`;
   }
@@ -478,6 +509,7 @@
     const params = new URLSearchParams();
     const q = state.plazaQuery.trim();
     if (q) params.set("q", q);
+    if (state.plazaCategory && state.plazaCategory !== "전체") params.set("category", state.plazaCategory);
     if (state.plazaSort === "comments") params.set("sort", "comments");
     const qs = params.toString();
     try {
@@ -505,7 +537,8 @@
     if (state.plaza === null) return `<div class="empty">공유 레시피를 불러오는 중…</div>`;
     const list = state.plaza;
     if (!list.length) {
-      return `<div class="empty">${state.plazaQuery.trim() ? "검색 결과가 없어요." : "아직 공유된 레시피가 없어요. ‘우리 집 레시피’에서 마음에 드는 메뉴를 광장에 공유해 보세요."}</div>`;
+      const filtering = state.plazaQuery.trim() || state.plazaCategory !== "전체";
+      return `<div class="empty">${filtering ? "조건에 맞는 공유 레시피가 없어요." : "아직 공유된 레시피가 없어요. ‘우리 집 레시피’에서 마음에 드는 메뉴를 광장에 공유해 보세요."}</div>`;
     }
     return list.map(sharedRecipeCardHtml).join("");
   }
@@ -530,6 +563,7 @@
         ${r.photoData ? `<img class="recipe-thumb" src="${esc(r.photoData)}" alt="${esc(r.title)} 완성 사진" loading="lazy">` : ""}
       </div>
       <div class="recipe-meta">
+        ${recipeCategoryBadgeHtml(r.category)}
         <span class="badge badge-room">🏠 ${esc(r.roomName)} 방</span>
         ${r.isMine ? `<span class="badge badge-me">우리 방</span>` : ""}
         <span class="badge badge-servings">${r.baseServings}인분 → ${roomBase}인분</span>
@@ -547,7 +581,9 @@
 
   function filteredRecipes() {
     const q = state.recipeQuery.trim().toLowerCase().replace(/\s+/g, "");
-    const list = [...state.data.recipes];
+    const cat = state.recipeCategory;
+    let list = [...state.data.recipes];
+    if (cat && cat !== "전체") list = list.filter((r) => recipeCategoryOf(r) === cat);
     if (!q) return list;
     return list.filter((r) =>
       r.title.toLowerCase().replace(/\s+/g, "").includes(q) ||
@@ -557,7 +593,8 @@
   function recipeCardsHtml() {
     const list = filteredRecipes();
     if (!list.length) {
-      return `<div class="empty">${state.recipeQuery ? "검색 결과가 없어요." : "레시피가 없어요. ‘＋ 새 레시피’로 첫 메뉴를 추가해 보세요."}</div>`;
+      const filtering = state.recipeQuery.trim() || state.recipeCategory !== "전체";
+      return `<div class="empty">${filtering ? "조건에 맞는 레시피가 없어요." : "레시피가 없어요. ‘＋ 새 레시피’로 첫 메뉴를 추가해 보세요."}</div>`;
     }
     const roomBase = state.data.room.baseServings;
     return list.map((r) => recipeCardHtml(r, roomBase)).join("");
@@ -589,6 +626,7 @@
         ${r.photoData ? `<img class="recipe-thumb" src="${esc(r.photoData)}" alt="${esc(r.title)} 완성 사진" loading="lazy">` : ""}
       </div>
       <div class="recipe-meta">
+        ${recipeCategoryBadgeHtml(r.category)}
         <span class="badge badge-servings">${r.baseServings}인분 → ${roomBase}인분</span>
         <span class="badge badge-factor">${factorText}</span>
         ${r.votes.count > 0 ? `<span class="badge badge-votes">♥ ${r.votes.count}</span>` : ""}
@@ -1146,6 +1184,7 @@
         ${r.photoData ? `<img class="recipe-photo-lg" src="${esc(r.photoData)}" alt="${esc(r.title)} 완성 사진">` : ""}
         ${r.description ? `<p class="recipe-desc">${esc(r.description)}</p>` : ""}
         <div class="recipe-meta">
+          ${recipeCategoryBadgeHtml(r.category)}
           <span class="badge badge-servings">${r.baseServings}인분 → ${roomBase}인분</span>
           <span class="badge badge-votes">♥ ${r.votes.count}</span>
           ${r.isShared ? `<span class="badge badge-shared">공유 중${r.commentCount > 0 ? ` · 💬 ${r.commentCount}` : ""}</span>` : ""}
@@ -1175,6 +1214,7 @@
     openSheet(`${sheetHead(r.title)}
       <div class="sheet-body">
         <div class="recipe-meta">
+          ${recipeCategoryBadgeHtml(r.category)}
           <span class="badge badge-room">🏠 ${esc(r.roomName)} 방</span>
           ${r.isMine ? `<span class="badge badge-me">우리 방</span>` : ""}
           <span class="badge badge-servings">${r.baseServings}인분 → ${roomBase}인분</span>
@@ -1255,7 +1295,10 @@
 
   function openRecipeForm(recipe) {
     const isEdit = !!recipe;
-    const r = recipe || { title: "", description: "", baseServings: 4, ingredients: [], steps: "" };
+    const r = recipe || { title: "", description: "", category: "한식", baseServings: 4, ingredients: [], steps: "" };
+    const curCategory = recipeCategoryOf(r);
+    const categoryOptions = recipeCategories().map((c) =>
+      `<option value="${esc(c)}"${c === curCategory ? " selected" : ""}>${esc(recipeCategoryLabel(c))}</option>`).join("");
     const list = r.ingredients && r.ingredients.length ? r.ingredients : [{ name: "", qty: "", unit: "" }];
     const photo = r.photoData || null;
     state.recipePhoto = photo;
@@ -1265,6 +1308,8 @@
         <input id="rf-title" name="title" maxlength="50" value="${esc(r.title)}" placeholder="예: 떡볶이" required>
         <label for="rf-desc">한 줄 설명 (선택)</label>
         <input id="rf-desc" name="description" maxlength="200" value="${esc(r.description)}" placeholder="예: 아이들이 좋아하는 간식">
+        <label for="rf-category">음식 분류</label>
+        <select id="rf-category" name="category">${categoryOptions}</select>
         <label for="rf-servings">원래 기준 인분</label>
         <div class="num-row"><input id="rf-servings" name="baseServings" type="number" inputmode="numeric" min="1" max="30" step="1" value="${r.baseServings}" required><span>인분</span></div>
         <fieldset class="ing-fieldset">
@@ -1564,12 +1609,13 @@
       const title = form.querySelector('[name="title"]').value.trim();
       if (!title) throw new UserError("메뉴 이름을 입력해 주세요.");
       const description = form.querySelector('[name="description"]').value.trim();
+      const category = form.querySelector('[name="category"]').value;
       const baseServings = Number(form.querySelector('[name="baseServings"]').value);
       if (!Number.isInteger(baseServings) || baseServings < 1 || baseServings > 30) throw new UserError("원래 기준 인분은 1~30 사이 숫자로 입력해 주세요.");
       const ingredients = collectIngredients(form);
       const steps = form.querySelector('[name="steps"]').value.trim();
       if (state.photoBusy) await state.photoBusy;
-      const payload = { title, description, baseServings, ingredients, steps, photoData: state.recipePhoto || null };
+      const payload = { title, description, category, baseServings, ingredients, steps, photoData: state.recipePhoto || null };
       if (id) await api("PATCH", `/recipes/${id}`, payload);
       else await api("POST", "/recipes", payload);
       closeSheet();
@@ -1838,6 +1884,21 @@
         if (state.recipesView === "plaza") state.plazaStale = true;
         renderApp();
         return;
+
+      case "recipe-category": {
+        const cat = el.dataset.category || "전체";
+        if (el.dataset.target === "plaza") {
+          state.plazaCategory = cat;
+          state.plaza = null; // 분류가 바뀌면 이전 목록을 비우고 새로 불러온다
+          state.plazaError = "";
+          state.plazaLoading = false;
+          renderApp();
+        } else {
+          state.recipeCategory = cat;
+          renderApp();
+        }
+        return;
+      }
 
       case "toggle-share-recipe": {
         const r = state.data.recipes.find((x) => x.id === el.dataset.id);

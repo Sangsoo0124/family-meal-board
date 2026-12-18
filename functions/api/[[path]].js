@@ -122,10 +122,17 @@ const AVOID_BROAD_TAGS = [
   { tags: ["고기", "육류"], items: ["소고기", "돼지고기", "닭고기", "오리고기", "양고기", "불고기감", "삼겹살", "앞다리살", "목살", "닭", "돼지"] },
 ];
 
+// 레시피 음식 분류. 배열 순서가 화면의 분류 칩 순서가 됩니다.
+const RECIPE_CATEGORIES = ["한식", "중식", "일식", "양식", "분식·간식", "캠핑·야외", "기타"];
+const RECIPE_CATEGORY_SET = new Set(RECIPE_CATEGORIES);
+const DEFAULT_RECIPE_CATEGORY = "한식";
+const recipeCategoryOf = (value) => (RECIPE_CATEGORY_SET.has(value) ? value : DEFAULT_RECIPE_CATEGORY);
+
 // 대가족 기본 샘플 레시피 (모두 4인분 기준). 새 방을 만들면 방마다 복사되어 자유롭게 수정·삭제할 수 있습니다.
 const SEED_RECIPES = [
   {
     title: "제육볶음",
+    category: "한식",
     description: "매콤달콤한 돼지고기 볶음, 밥도둑 대표 메뉴",
     baseServings: 4,
     ingredients: [
@@ -138,6 +145,7 @@ const SEED_RECIPES = [
   },
   {
     title: "카레라이스",
+    category: "양식",
     description: "아이부터 어른까지 잘 먹는 부드러운 카레",
     baseServings: 4,
     ingredients: [
@@ -149,6 +157,7 @@ const SEED_RECIPES = [
   },
   {
     title: "소고기 미역국",
+    category: "한식",
     description: "생일·아침상에 좋은 담백한 미역국",
     baseServings: 4,
     ingredients: [
@@ -159,6 +168,7 @@ const SEED_RECIPES = [
   },
   {
     title: "닭볶음탕",
+    category: "한식",
     description: "매콤한 양념에 감자까지 듬뿍, 온 가족 한 냄비",
     baseServings: 4,
     ingredients: [
@@ -170,6 +180,7 @@ const SEED_RECIPES = [
   },
   {
     title: "잔치국수",
+    category: "한식",
     description: "멸치 육수에 애호박·양파 고명을 올린 따뜻한 국수",
     baseServings: 4,
     ingredients: [
@@ -182,6 +193,7 @@ const SEED_RECIPES = [
   },
   {
     title: "김치찌개",
+    category: "한식",
     description: "잘 익은 김치와 돼지고기, 두부를 넣어 끓인 국물 찌개",
     baseServings: 4,
     ingredients: [
@@ -193,6 +205,7 @@ const SEED_RECIPES = [
   },
   {
     title: "된장찌개",
+    category: "한식",
     description: "구수한 된장 국물에 채소와 두부가 가득",
     baseServings: 4,
     ingredients: [
@@ -204,6 +217,7 @@ const SEED_RECIPES = [
   },
   {
     title: "소불고기",
+    category: "한식",
     description: "달콤 짭짤한 양념에 채소를 듬뿍 넣은 소불고기",
     baseServings: 4,
     ingredients: [
@@ -212,6 +226,18 @@ const SEED_RECIPES = [
       ["참기름", 1, "큰술"], ["다진 마늘", 1, "큰술"], ["후춧가루", 1, "작은술"], ["물", 100, "ml"],
     ],
     steps: "1. 소고기는 핏물을 키친타월로 살짝 닦는다.\n2. 진간장, 설탕, 맛술, 참기름, 다진 마늘, 후춧가루, 물을 섞어 양념을 만든다.\n3. 고기에 양념을 부어 30분 이상 재운다.\n4. 양파, 당근, 대파를 썰어 팬에 볶다가 고기와 팽이버섯을 넣는다.\n5. 양념이 살짝 졸아들 때까지 센 불에서 볶는다.",
+  },
+  {
+    title: "캠핑 바비큐 모둠",
+    category: "캠핑·야외",
+    description: "숯불 위에 고기·소시지·채소를 골고루 구워 먹는 야외 바비큐",
+    baseServings: 4,
+    ingredients: [
+      ["삼겹살", 500, "g"], ["목살", 300, "g"], ["모둠 소시지", 4, "개"], ["새송이버섯", 4, "개"],
+      ["애호박", 1, "개"], ["양파", 1, "개"], ["파프리카", 1, "개"], ["쌈채소", 200, "g"],
+      ["쌈장", 2, "큰술"], ["소금", 1, "작은술"], ["후춧가루", 1, "작은술"], ["참기름", 1, "큰술"],
+    ],
+    steps: "1. 삼겹살과 목살은 먹기 좋은 크기로 썰어 소금, 후춧가루로 밑간한다.\n2. 새송이버섯, 애호박, 양파, 파프리카는 큼직하게 썰고 소시지는 칼집을 낸다.\n3. 숯불을 충분히 달군 뒤 고기부터 올려 겉이 노릇해질 때까지 굽는다.\n4. 소시지와 채소를 곁들여 굽고, 쌈채소에 쌈장과 참기름을 섞은 소스를 올려 싸 먹는다.",
   },
 ];
 
@@ -326,6 +352,16 @@ function parseServings(value) {
   if (!Number.isInteger(n) || n < 1 || n > 30) fail(400, "기준 인분은 1~30 사이의 정수로 입력해 주세요.");
   return n;
 }
+// 레시피 음식 분류 검증.
+// 생략(undefined)했을 때만 기본값 '한식'을 쓰고, 그 밖의 값은 허용 목록에 있어야 한다.
+function parseRecipeCategory(value, { useDefault = false } = {}) {
+  if (value === undefined && useDefault) return DEFAULT_RECIPE_CATEGORY;
+  const text = typeof value === "string" ? normalizeDisplayText(value) : "";
+  if (!RECIPE_CATEGORY_SET.has(text)) {
+    fail(400, `음식 분류를 다시 골라 주세요. (${RECIPE_CATEGORIES.join(", ")})`);
+  }
+  return text;
+}
 function parsePositiveNumber(value, label, max = 100000) {
   const n = Number(value);
   if (!isFinite(n) || n <= 0 || n > max) fail(400, `${label}은(는) 0보다 큰 숫자로 입력해 주세요.`);
@@ -416,6 +452,7 @@ const SHARE_RECIPE_COLUMNS = [
   ["forked_from_recipe_id", "TEXT"],
   ["forked_from_room_name", "TEXT"],
   ["photo_data", "TEXT"],
+  ["category", "TEXT NOT NULL DEFAULT '한식'"],
 ];
 const SHARE_COMMENT_COLUMNS = [
   ["photo_data", "TEXT"],
@@ -609,7 +646,7 @@ function serializeRecipe(row, roomRow, votesByRecipe, members, meId, commentsByR
     }));
   const votes = votesByRecipe.get(row.id) || [];
   return {
-    id: row.id, title: row.title, description: row.description || "", baseServings: row.base_servings,
+    id: row.id, title: row.title, description: row.description || "", category: recipeCategoryOf(row.category), baseServings: row.base_servings,
     ingredients: rawIngredients, steps: row.steps || "", isSeed: !!row.is_seed,
     factor: Math.round(factor * 1000) / 1000,
     votes: { count: votes.length, voters: votes.map((v) => v.name), votedByMe: votes.some((v) => v.memberId === meId) },
@@ -632,7 +669,7 @@ function serializeSharedRecipe(row, roomRow, commentCount, myRoomId) {
       scaledQty: roundNice(Number(i.qty) * factor),
     }));
   return {
-    id: row.id, title: row.title, description: row.description || "",
+    id: row.id, title: row.title, description: row.description || "", category: recipeCategoryOf(row.category),
     baseServings: row.base_servings, ingredients, steps: row.steps || "",
     roomName: row.room_name || "",
     isMine: row.room_id === myRoomId,
@@ -777,6 +814,8 @@ function guessStoreCategories(name, categoryName, type) {
 // ---------- 방 만들기 / 들어가기 ----------
 
 async function handleCreateRoom(request, env) {
+  // 예전 DB(recipes.category 없음)에 새 방의 시드 레시피를 넣기 전에 먼저 보강한다.
+  await ensureShareSchema(env);
   const body = await readJson(request);
   const roomName = parseName(body.roomName, "방 이름", 40);
   const ownerName = parseName(body.name, "내 이름", 20);
@@ -813,9 +852,9 @@ async function handleCreateRoom(request, env) {
 
   for (const seed of SEED_RECIPES) {
     const ingredients = seed.ingredients.map(([name, qty, unit]) => ({ name, qty, unit }));
-    await run(env, `INSERT INTO recipes (id, room_id, title, description, base_servings, ingredients, steps, is_seed, created_by, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 1, NULL, ?, ?)`,
-      newId(), roomId, seed.title, seed.description, seed.baseServings, JSON.stringify(ingredients), seed.steps, now, now);
+    await run(env, `INSERT INTO recipes (id, room_id, title, description, category, base_servings, ingredients, steps, is_seed, created_by, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, ?, ?)`,
+      newId(), roomId, seed.title, seed.description, recipeCategoryOf(seed.category), seed.baseServings, JSON.stringify(ingredients), seed.steps, now, now);
   }
 
   const cookie = await createSession(env, request, roomId, memberId);
@@ -942,7 +981,7 @@ async function handleState(env, auth, url) {
     me: { id: auth.memberId, name: auth.memberName, role: auth.memberRole },
     members, recipes, mealPlans, shopping, stores,
     weekStart, weekEnd: addDays(weekStart, 6), today, todayIndex,
-    categories: CATEGORIES, storeTypes: STORE_TYPES,
+    categories: CATEGORIES, storeTypes: STORE_TYPES, recipeCategories: RECIPE_CATEGORIES,
   });
 }
 
@@ -1045,6 +1084,7 @@ async function handleCreateRecipe(request, env, auth) {
   const room = await requireRoomRow(env, auth);
   const title = parseName(body.title, "메뉴 이름", 50);
   const description = parseOptionalText(body.description, 200, "설명");
+  const category = parseRecipeCategory(body.category, { useDefault: true });
   const baseServings = body.baseServings === undefined ? 4 : parseServings(body.baseServings);
   const ingredients = parseIngredientsInput(body.ingredients);
   const steps = parseOptionalText(body.steps, 2000, "조리 순서");
@@ -1058,9 +1098,9 @@ async function handleCreateRecipe(request, env, auth) {
 
   const id = newId();
   const now = nowIso();
-  await run(env, `INSERT INTO recipes (id, room_id, title, description, base_servings, ingredients, steps, is_seed, created_by, created_at, updated_at, photo_data)
-    VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
-    id, auth.roomId, title, description, baseServings, JSON.stringify(ingredients), steps, auth.memberId, now, now, photoData);
+  await run(env, `INSERT INTO recipes (id, room_id, title, description, category, base_servings, ingredients, steps, is_seed, created_by, created_at, updated_at, photo_data)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+    id, auth.roomId, title, description, category, baseServings, JSON.stringify(ingredients), steps, auth.memberId, now, now, photoData);
   const row = await first(env, "SELECT * FROM recipes WHERE id = ?", id);
   const members = await getRoomMembers(env, auth);
   const recipe = await recipeToPayload(env, row, room, members, auth.memberId);
@@ -1082,6 +1122,7 @@ async function handlePatchRecipe(request, env, auth, recipeId) {
     sets.push("title = ?"); args.push(title);
   }
   if ("description" in body) { sets.push("description = ?"); args.push(parseOptionalText(body.description, 200, "설명")); }
+  if ("category" in body) { sets.push("category = ?"); args.push(parseRecipeCategory(body.category)); }
   if ("baseServings" in body) { sets.push("base_servings = ?"); args.push(parseServings(body.baseServings)); }
   if ("ingredients" in body) { sets.push("ingredients = ?"); args.push(JSON.stringify(parseIngredientsInput(body.ingredients))); }
   if ("steps" in body) { sets.push("steps = ?"); args.push(parseOptionalText(body.steps, 2000, "조리 순서")); }
@@ -1129,12 +1170,24 @@ async function handleListSharedRecipes(env, auth, url) {
   const qRaw = normalizeDisplayText((url.searchParams.get("q") || "").slice(0, 60));
   const q = normKey(qRaw);
   const sort = url.searchParams.get("sort") === "comments" ? "comments" : "latest";
+  // 분류 필터: 빈 값·'전체'는 전체 목록, 그 외에는 허용된 분류만 받는다.
+  const categoryRaw = normalizeDisplayText(url.searchParams.get("category") || "");
+  let category = null;
+  if (categoryRaw && categoryRaw !== "전체") {
+    if (!RECIPE_CATEGORY_SET.has(categoryRaw)) {
+      fail(400, `분류 필터가 올바르지 않습니다. (${RECIPE_CATEGORIES.join(", ")})`);
+    }
+    category = categoryRaw;
+  }
   const rows = await all(env, `SELECT r.*, rm.name AS room_name,
       (SELECT COUNT(*) FROM recipe_comments c WHERE c.recipe_id = r.id) AS comment_count
     FROM recipes r JOIN rooms rm ON rm.id = r.room_id
     WHERE r.is_shared = 1
     ORDER BY COALESCE(r.shared_at, r.created_at) DESC, r.rowid DESC LIMIT 500`);
   let list = rows.map((row) => serializeSharedRecipe(row, room, row.comment_count, auth.roomId));
+  if (category) {
+    list = list.filter((r) => r.category === category);
+  }
   if (q) {
     list = list.filter((r) =>
       normKey(r.title).includes(q) ||
@@ -1146,7 +1199,7 @@ async function handleListSharedRecipes(env, auth, url) {
     list.sort((a, b) => (b.commentCount - a.commentCount) ||
       String(b.sharedAt || "").localeCompare(String(a.sharedAt || "")));
   }
-  return json({ recipes: list.slice(0, MAX_SHARED_LIST), total: list.length, query: qRaw, sort });
+  return json({ recipes: list.slice(0, MAX_SHARED_LIST), total: list.length, query: qRaw, sort, category: category || "" });
 }
 
 async function handleImportSharedRecipe(env, auth, sourceId) {
@@ -1177,10 +1230,10 @@ async function handleImportSharedRecipe(env, auth, sourceId) {
 
   const id = newId();
   const now = nowIso();
-  await run(env, `INSERT INTO recipes (id, room_id, title, description, base_servings, ingredients, steps, is_seed,
+  await run(env, `INSERT INTO recipes (id, room_id, title, description, category, base_servings, ingredients, steps, is_seed,
       created_by, created_at, updated_at, is_shared, shared_at, forked_from_recipe_id, forked_from_room_name, photo_data)
-    VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 0, NULL, ?, ?, ?)`,
-    id, auth.roomId, title, src.description || "", src.base_servings, src.ingredients, src.steps || "",
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 0, NULL, ?, ?, ?)`,
+    id, auth.roomId, title, src.description || "", recipeCategoryOf(src.category), src.base_servings, src.ingredients, src.steps || "",
     auth.memberId, now, now, src.id, src.room_name, src.photo_data || null);
   const row = await first(env, "SELECT * FROM recipes WHERE id = ?", id);
   const members = await getRoomMembers(env, auth);

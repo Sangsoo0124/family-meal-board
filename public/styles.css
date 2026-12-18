@@ -164,6 +164,8 @@ h2.section-title { font-size: 21px; margin: 16px 2px 4px; color: var(--accent-da
 .badge-comments { background: #eef2f7; color: #43566d; }
 .badge-fork { background: var(--yellow-soft); color: var(--yellow-ink); }
 .badge-room { background: var(--accent-soft); color: var(--accent-dark); }
+.badge-category { background: #eef2f7; color: #43566d; }
+.badge-category.camp { background: #e7f3e4; color: #2f6b4f; }
 .empty {
   text-align: center; color: var(--muted); font-size: 14px; padding: 26px 12px;
   background: var(--card); border: 1px dashed var(--border); border-radius: 14px; margin-bottom: 14px;
@@ -261,6 +263,13 @@ h2.section-title { font-size: 21px; margin: 16px 2px 4px; color: var(--accent-da
 .shared-preview { margin-top: 4px; }
 .recipe-toolbar input { margin: 0; flex: 1; }
 .recipe-toolbar .primary-btn { flex: 0 0 auto; white-space: nowrap; }
+.category-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: -2px 0 12px; }
+.category-chip {
+  border: 1px solid var(--border); background: var(--card); color: var(--ink);
+  border-radius: 999px; padding: 5px 11px; font-size: 12.5px; font-weight: 700;
+  cursor: pointer; font-family: inherit; white-space: nowrap; line-height: 1.4;
+}
+.category-chip.active { background: var(--accent-dark); border-color: var(--accent-dark); color: #f2fbf4; }
 .recipe-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
 .recipe-head > div { flex: 1; min-width: 0; }
 .recipe-card { padding: 15px 16px; }

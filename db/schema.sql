@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS recipes (
   room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
   title TEXT NOT NULL,
   description TEXT NOT NULL DEFAULT '',
+  category TEXT NOT NULL DEFAULT '한식',     -- 음식 분류: 한식 | 중식 | 일식 | 양식 | 분식·간식 | 캠핑·야외 | 기타
   base_servings INTEGER NOT NULL DEFAULT 4,
   ingredients TEXT NOT NULL DEFAULT '[]',  -- JSON 배열: [{name, qty, unit}]
   steps TEXT NOT NULL DEFAULT '',

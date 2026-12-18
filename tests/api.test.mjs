@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const schemaSql = fs.readFileSync(path.join(__dirname, "../db/schema.sql"), "utf8");
@@ -134,7 +135,7 @@ test("공개 상태 확인과 인증 경계", async (t) => {
   assert.equal((await call(env, "GET", "/api/room-preview?code=ZZZZZZ")).status, 404);
 });
 
-test("방 생성: 6자리 코드, 기본 레시피 8종, 9인분 환산, 로그아웃", async (t) => {
+test("방 생성: 6자리 코드, 기본 레시피 9종, 9인분 환산, 로그아웃", async (t) => {
   const env = await newEnv(t);
   const created = await createRoom(env, { region: "양평군 서종면", avoid: "땅콩, 새우" });
   const { room, me } = created.data;
@@ -159,14 +160,25 @@ test("방 생성: 6자리 코드, 기본 레시피 8종, 9인분 환산, 로그�
   const state = await getState(env, created.cookie, "2026-12-16");
   assert.equal(state.weekStart, "2026-12-14");
   assert.equal(state.weekEnd, "2026-12-20");
-  assert.equal(state.recipes.length, 8);
+  assert.equal(state.recipes.length, 9);
   assert.equal(state.members.length, 1);
   assert.equal(state.me.name, "상수");
 
   const titles = state.recipes.map((r) => r.title);
-  for (const tName of ["제육볶음", "카레라이스", "소고기 미역국", "닭볶음탕", "잔치국수", "김치찌개", "된장찌개", "소불고기"]) {
+  for (const tName of ["제육볶음", "카레라이스", "소고기 미역국", "닭볶음탕", "잔치국수", "김치찌개", "된장찌개", "소불고기", "캠핑 바비큐 모둠"]) {
     assert.ok(titles.includes(tName), `${tName} 샘플 레시피가 있어야 한다`);
   }
+  // 모든 샘플 레시피에 음식 분류가 지정되어 있다
+  const allowedCategories = ["한식", "중식", "일식", "양식", "분식·간식", "캠핑·야외", "기타"];
+  assert.deepEqual(state.recipeCategories, allowedCategories);
+  for (const r of state.recipes) assert.ok(allowedCategories.includes(r.category), `${r.title} 분류: ${r.category}`);
+  assert.equal(findRecipe(state, "제육볶음").category, "한식");
+  assert.equal(findRecipe(state, "카레라이스").category, "양식");
+  const camp = findRecipe(state, "캠핑 바비큐 모둠");
+  assert.equal(camp.category, "캠핑·야외");
+  assert.equal(camp.baseServings, 4);
+  assert.ok(camp.ingredients.length >= 4, "캠핑 샘플도 4인분 재료를 갖춘다");
+  assert.ok(findIng(camp, "삼겹살"));
 
   const jeyuk = findRecipe(state, "제육볶음");
   assert.equal(jeyuk.baseServings, 4);
@@ -274,7 +286,7 @@ test("방 격리: 다른 방 데이터에는 접근할 수 없다", async (t) =>
   assert.equal((await call(env, "PATCH", `/api/stores/${store1.data.store.id}`, { cookie: r2.cookie, body: { name: "x" } })).status, 404);
   assert.equal((await call(env, "DELETE", `/api/stores/${store1.data.store.id}`, { cookie: r2.cookie })).status, 404);
   const s2After = await getState(env, r2.cookie);
-  assert.equal(s2After.recipes.length, 8);
+  assert.equal(s2After.recipes.length, 9);
   assert.equal(s2After.shopping.length, 0);
   assert.equal(s2After.stores.length, 0);
   assert.equal(s2After.mealPlans.length, 0);
@@ -341,7 +353,7 @@ test("레시피 CRUD·검증, 삭제 시 식단·투표 정리", async (t) => {
   const state1 = await getState(env, cookie);
   assert.equal(findRecipe(state1, "국물떡볶이"), undefined);
   assert.equal(state1.mealPlans.length, 0);
-  assert.equal(state1.recipes.length, 8);
+  assert.equal(state1.recipes.length, 9);
 });
 
 test("메뉴 투표: 하트 토글, 중복 방지, 취소", async (t) => {
@@ -978,7 +990,7 @@ test("방 간 레시피 공유: 비공개 격리, 공유 토글, 광장 목록·
   assert.ok(forked, "가져온 레시피가 우리 방 목록에 있어야 한다");
   assert.equal(forked.forkedFromRoomName, "김씨네 식탁");
   assert.equal(forked.isShared, false);
-  assert.equal(stB.recipes.length, 9); // 시드 8 + 가져온 1
+  assert.equal(stB.recipes.length, 10); // 시드 9 + 가져온 1
 
   // 같은 레시피를 다시 가져오면 이름이 겹치지 않게 출처 방 이름이 붙는다
   const imported2 = await call(env, "POST", `/api/shared-recipes/${rec.id}/import`, { cookie: cookieB, body: {} });
@@ -1275,6 +1287,160 @@ test("기존 DB(photo_data 컬럼 없는 스키마)도 ensureShareSchema가 무�
   assert.equal(again.data.recipes[0].photoData, PHOTO);
 });
 
+test("레시피 음식 분류: 생성·수정·검증, 공유 광장 분류 필터, 가져오기 시 분류 복사", async (t) => {
+  const env = await newEnv(t);
+  const roomA = await createRoom(env, { roomName: "김씨네 식탁", baseServings: 8, name: "상수" });
+  const roomB = await createRoom(env, { roomName: "이씨네 식탁", baseServings: 6, name: "미영" });
+  const cookieA = roomA.cookie;
+  const cookieB = roomB.cookie;
+
+  // 1) 분류를 생략하면 기본값 '한식'
+  const def = await call(env, "POST", "/api/recipes", {
+    cookie: cookieA, body: { title: "시금치 나물", baseServings: 4, ingredients: [{ name: "시금치", qty: 200, unit: "g" }], steps: "" },
+  });
+  assert.equal(def.status, 201);
+  assert.equal(def.data.recipe.category, "한식");
+  assert.equal(findRecipe(await getState(env, cookieA), "시금치 나물").category, "한식");
+
+  // 2) 분류를 지정해 추가
+  const camp = await call(env, "POST", "/api/recipes", {
+    cookie: cookieA,
+    body: {
+      title: "야외 솥뚜껑 어묵탕", category: "캠핑·야외", baseServings: 4,
+      ingredients: [{ name: "어묵", qty: 400, unit: "g" }, { name: "무", qty: 0.5, unit: "개" }], steps: "1. 끓인다.",
+    },
+  });
+  assert.equal(camp.status, 201);
+  assert.equal(camp.data.recipe.category, "캠핑·야외");
+  const campId = camp.data.recipe.id;
+  const listed = await call(env, "GET", "/api/recipes", { cookie: cookieA });
+  assert.equal(listed.status, 200);
+  assert.equal(listed.data.recipes.find((r) => r.id === campId).category, "캠핑·야외");
+  assert.ok(listed.data.recipes.every((r) => typeof r.category === "string" && r.category.length > 0), "모든 레시피에 category 가 있다");
+
+  // 3) 유효하지 않은 분류는 명시적 400 (생략만 기본값을 쓴다)
+  for (const bad of ["이탈리안", "해산물", "", null, 123, true, "한 식"]) {
+    const res = await call(env, "POST", "/api/recipes", {
+      cookie: cookieA, body: { title: `잘못된 분류 ${String(bad)}`, category: bad, baseServings: 4, ingredients: [] },
+    });
+    assert.equal(res.status, 400, `잘못된 분류 ${JSON.stringify(bad)}는 400이어야 한다`);
+  }
+  const stateAfterBad = await getState(env, cookieA);
+  assert.equal(stateAfterBad.recipes.length, 9 + 2, "400으로 거절된 레시피는 저장되지 않는다");
+
+  // 4) 수정: 분류 변경, 잘못된 분류는 400이고 기존 값 유지
+  const patched = await call(env, "PATCH", `/api/recipes/${campId}`, { cookie: cookieA, body: { category: "한식" } });
+  assert.equal(patched.status, 200);
+  assert.equal(patched.data.recipe.category, "한식");
+  assert.equal((await call(env, "PATCH", `/api/recipes/${campId}`, { cookie: cookieA, body: { category: "없는분류" } })).status, 400);
+  assert.equal((await call(env, "PATCH", `/api/recipes/${campId}`, { cookie: cookieA, body: { category: null } })).status, 400);
+  assert.equal(findRecipe(await getState(env, cookieA), "야외 솥뚜껑 어묵탕").category, "한식");
+  const back = await call(env, "PATCH", `/api/recipes/${campId}`, { cookie: cookieA, body: { category: "캠핑·야외" } });
+  assert.equal(back.status, 200);
+  assert.equal(back.data.recipe.category, "캠핑·야외");
+  // 다른 방 레시피의 분류는 바꿀 수 없다
+  assert.equal((await call(env, "PATCH", `/api/recipes/${campId}`, { cookie: cookieB, body: { category: "한식" } })).status, 404);
+
+  // 5) 공유 광장: 응답에 category 포함, ?category= 필터
+  const jeyuk = findRecipe(await getState(env, cookieA), "제육볶음");
+  await call(env, "POST", `/api/recipes/${jeyuk.id}/share`, { cookie: cookieA, body: {} });
+  await call(env, "POST", `/api/recipes/${campId}/share`, { cookie: cookieA, body: {} });
+
+  const all = await call(env, "GET", "/api/shared-recipes", { cookie: cookieB });
+  assert.equal(all.status, 200);
+  assert.equal(all.data.recipes.length, 2);
+  assert.equal(all.data.recipes.find((r) => r.id === campId).category, "캠핑·야외");
+  assert.equal(all.data.recipes.find((r) => r.id === jeyuk.id).category, "한식");
+
+  const plazaBy = async (category, extra = "") =>
+    await call(env, "GET", `/api/shared-recipes?category=${encodeURIComponent(category)}${extra}`, { cookie: cookieB });
+  const onlyCamp = await plazaBy("캠핑·야외");
+  assert.equal(onlyCamp.status, 200);
+  assert.deepEqual(onlyCamp.data.recipes.map((r) => r.id), [campId]);
+  assert.equal(onlyCamp.data.category, "캠핑·야외");
+  const onlyKorean = await plazaBy("한식");
+  assert.equal(onlyKorean.status, 200);
+  assert.deepEqual(onlyKorean.data.recipes.map((r) => r.id), [jeyuk.id]);
+  const none = await plazaBy("중식");
+  assert.equal(none.status, 200);
+  assert.equal(none.data.recipes.length, 0);
+  const whole = await plazaBy("전체");
+  assert.equal(whole.status, 200);
+  assert.equal(whole.data.recipes.length, 2);
+  // 검색어와 분류를 함께 적용
+  const combined = await call(env, "GET", `/api/shared-recipes?q=${encodeURIComponent("제육")}&category=${encodeURIComponent("캠핑·야외")}`, { cookie: cookieB });
+  assert.equal(combined.data.recipes.length, 0);
+  // 잘못된 분류 필터는 400, 빈 값은 전체
+  assert.equal((await plazaBy("해산물")).status, 400);
+  assert.equal((await plazaBy("")).status, 200);
+
+  // 6) 가져오기: 원본 분류를 그대로 복사
+  const imported = await call(env, "POST", `/api/shared-recipes/${campId}/import`, { cookie: cookieB, body: {} });
+  assert.equal(imported.status, 201);
+  assert.equal(imported.data.recipe.category, "캠핑·야외");
+  const stB = await getState(env, cookieB);
+  assert.equal(findRecipe(stB, "야외 솥뚜껑 어묵탕").category, "캠핑·야외");
+});
+
+test("기존 DB(category 컬럼 없는 스키마)도 ensureShareSchema가 분류 컬럼을 무중단 보강한다", async (t) => {
+  const oldSchema = schemaSql.replace(/\n  category TEXT NOT NULL DEFAULT '한식',[^\n]*/, "");
+  assert.ok(!oldSchema.includes("DEFAULT '한식'"), "이전 스키마 시뮬레이션에 recipes.category 가 없어야 한다");
+  const DB = await openDb(oldSchema);
+  t.after(() => DB.close());
+  const env = { DB };
+
+  // 예전 스키마에 이미 방·구성원·레시피가 쌓여 있던 상황을 직접 만든다
+  const now = new Date().toISOString();
+  const roomId = "1".repeat(32);
+  const memberId = "2".repeat(32);
+  const recipeId = "3".repeat(32);
+  const token = "ab".repeat(32);
+  const sqlRun = (sql, ...args) => DB.prepare(sql).bind(...args).run();
+  await sqlRun("INSERT INTO rooms (id, name, code, region, base_servings, created_at) VALUES (?, ?, ?, ?, ?, ?)", roomId, "옛날 식탁", "OLD234", "", 4, now);
+  await sqlRun("INSERT INTO members (id, room_id, name, name_norm, role, avoid, created_at, last_active_at) VALUES (?, ?, ?, ?, 'owner', '[]', ?, ?)",
+    memberId, roomId, "상수", "상수", now, now);
+  await sqlRun("INSERT INTO sessions (token_hash, member_id, room_id, expires_at, created_at) VALUES (?, ?, ?, ?, ?)",
+    createHash("sha256").update(token).digest("hex"), memberId, roomId, new Date(Date.now() + 86400000).toISOString(), now);
+  await sqlRun("INSERT INTO recipes (id, room_id, title, description, base_servings, ingredients, steps, is_seed, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+    recipeId, roomId, "옛 제육볶음", "", 4, JSON.stringify([{ name: "돼지고기", qty: 500, unit: "g" }]), "", now, now);
+  const cookie = `fmb_session=${token}`;
+
+  // 인증 요청을 보내면 ensureShareSchema 가 recipes.category 컬럼을 기본값 '한식'으로 보강한다
+  const st = await getState(env, cookie);
+  assert.equal(st.recipes.length, 1);
+  assert.equal(st.recipes[0].id, recipeId);
+  assert.equal(st.recipes[0].category, "한식");
+  assert.deepEqual(st.recipeCategories, ["한식", "중식", "일식", "양식", "분식·간식", "캠핑·야외", "기타"]);
+
+  // 보강 후에는 분류 지정 생성·수정·공유 필터가 모두 동작한다
+  const made = await call(env, "POST", "/api/recipes", {
+    cookie, body: { title: "보강 후 캠핑 요리", category: "캠핑·야외", baseServings: 4, ingredients: [], steps: "" },
+  });
+  assert.equal(made.status, 201, JSON.stringify(made.data).slice(0, 200));
+  assert.equal(made.data.recipe.category, "캠핑·야외");
+  const patched = await call(env, "PATCH", `/api/recipes/${recipeId}`, { cookie, body: { category: "분식·간식" } });
+  assert.equal(patched.status, 200);
+  assert.equal(patched.data.recipe.category, "분식·간식");
+  assert.equal((await call(env, "POST", `/api/recipes/${made.data.recipe.id}/share`, { cookie, body: {} })).status, 200);
+  const plaza = await call(env, "GET", `/api/shared-recipes?category=${encodeURIComponent("캠핑·야외")}`, { cookie });
+  assert.equal(plaza.status, 200);
+  assert.equal(plaza.data.recipes.length, 1);
+  assert.equal(plaza.data.recipes[0].id, made.data.recipe.id);
+
+  // 두 번째 호출(이미 컬럼이 있는 상태)도 오류 없이 통과한다
+  assert.equal((await call(env, "GET", "/api/state", { cookie })).status, 200);
+
+  // 예전 스키마 DB에서 바로 새 방을 만들어도 시드 9종이 분류와 함께 들어간다
+  const DB2 = await openDb(oldSchema);
+  t.after(() => DB2.close());
+  const env2 = { DB: DB2 };
+  const room2 = await createRoom(env2, { roomName: "새 방", baseServings: 4, name: "미영" });
+  const st2 = await getState(env2, room2.cookie);
+  assert.equal(st2.recipes.length, 9);
+  assert.equal(findRecipe(st2, "캠핑 바비큐 모둠").category, "캠핑·야외");
+  assert.equal(findRecipe(st2, "제육볶음").category, "한식");
+});
+
 test("정적 검증: 프론트/백엔드 공유 API 경로 일치, CSP·XSS 안전 규칙", async () => {
   const appJs = fs.readFileSync(path.join(__dirname, "../public/app.js"), "utf8");
   const apiJs = fs.readFileSync(path.join(__dirname, "../functions/api/[[path]].js"), "utf8");
@@ -1334,4 +1500,18 @@ test("정적 검증: 프론트/백엔드 공유 API 경로 일치, CSP·XSS 안�
   assert.ok(photoPattern.test("data:image/png;base64,QUJD") && photoPattern.test("data:image/webp;base64,QUJD"), "PNG·WebP 허용");
   assert.ok(!photoPattern.test("data:image/svg+xml;base64,PHN2Zz4="), "SVG 차단");
   assert.ok(!photoPattern.test("data:text/html;base64,PHNjcmlwdD4="), "HTML 차단");
+
+  // ---- 레시피 음식 분류 정적 검증 ----
+  assert.ok(schemaSql.includes("category TEXT NOT NULL DEFAULT '한식'"), "schema.sql 에 recipes.category 컬럼");
+  assert.ok(apiJs.includes("[\"category\", \"TEXT NOT NULL DEFAULT '한식'\"]"), "ensureShareSchema category 보강");
+  assert.ok(apiJs.includes("RECIPE_CATEGORIES = [\"한식\", \"중식\", \"일식\", \"양식\", \"분식·간식\", \"캠핑·야외\", \"기타\"]"), "허용 분류 상수");
+  assert.ok(apiJs.includes("recipeCategories: RECIPE_CATEGORIES"), "/api/state 에 허용 분류 목록 제공");
+  assert.ok(apiJs.includes("category: \"캠핑·야외\""), "캠핑·야외 샘플 레시피 시드");
+  assert.ok(appJs.includes("data-action=\"recipe-category\"") && appJs.includes("category-chips"), "프론트 분류 칩 필터");
+  assert.ok(appJs.includes("id=\"rf-category\"") && appJs.includes("name=\"category\""), "레시피 시트 음식 분류 선택");
+  assert.ok(appJs.includes("badge-category"), "카드·상세 분류 배지");
+  assert.ok(appJs.includes("🏕️"), "캠핑·야외 시각 구분 아이콘");
+  assert.ok(appJs.includes("params.set(\"category\", state.plazaCategory)"), "공유 광장 category 쿼리 전달");
+  assert.ok(appJs.includes("recipeCategory: \"전체\"") && appJs.includes("plazaCategory: \"전체\""), "분류 필터 상태(전체 기본값)");
+  assert.ok(/category-chips/.test(fs.readFileSync(path.join(__dirname, "../public/styles.css"), "utf8")), "분류 칩 스타일");
 });
