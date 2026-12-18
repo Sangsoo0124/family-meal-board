@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="theme-color" content="#2f6b4f">
+<title>우리집 식탁 — 가족 식단·장보기</title>
+<meta name="description" content="다자녀 가족을 위한 주간 식단 투표, 인분 환산, 장보기 목록과 단골 마트·시장 안내">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%232f6b4f'/%3E%3Ctext x='50' y='68' font-size='54' text-anchor='middle' fill='%23fff7e8'%3E%F0%9F%8D%B1%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<div id="app">
+  <header id="topbar" class="hidden">
+    <div class="topbar-left">
+      <div class="app-title">우리집 식탁</div>
+      <div id="room-line" class="room-line"></div>
+    </div>
+    <span id="me-chip" class="me-chip"></span>
+  </header>
+
+  <!-- 입장 화면 -->
+  <section id="view-auth" class="view hidden">
+    <div class="hero">
+      <div class="hero-badge">다자녀 가족을 위한 식단 보드</div>
+      <h1>우리집 식탁</h1>
+      <p>이번 주 식단을 함께 정하고,<br>우리 집 인분으로 재료를 환산해 장보기와 가격까지 한 번에.</p>
+      <div class="hero-features" aria-hidden="true">
+        <span>🍱 식단·투표</span><span>📖 인분 환산</span><span>🛒 장보기·가격</span><span>🏪 단골 마트</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="tabs" role="tablist" aria-label="입장 방식">
+        <button id="auth-tab-join" class="tab active" type="button" role="tab" aria-selected="true" data-action="auth-tab" data-tab="join">방 들어가기</button>
+        <button id="auth-tab-create" class="tab" type="button" role="tab" aria-selected="false" data-action="auth-tab" data-tab="create">새 방 만들기</button>
+      </div>
+
+      <form id="join-form" novalidate>
+        <label for="join-code">방 코드 (6자리)</label>
+        <input id="join-code" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="10"
+          placeholder="예: ABC234" required>
+        <div id="room-preview" class="room-preview hidden" aria-live="polite"></div>
+        <label for="join-name">내 이름</label>
+        <input id="join-name" autocomplete="name" maxlength="20" placeholder="예: 상수, 미영, 예현" required>
+        <div id="join-pass-wrap" class="hidden">
+          <label for="join-password">방 비밀번호</label>
+          <input id="join-password" type="password" autocomplete="current-password" maxlength="30" placeholder="방 비밀번호">
+        </div>
+        <label for="join-avoid">못 먹는 재료·알레르기 (선택)</label>
+        <input id="join-avoid" maxlength="200" placeholder="쉼표로 구분 — 예: 땅콩, 새우, 오이">
+        <p class="hint">처음 들어가는 이름이면 새 구성원으로 등록되고, 이미 있는 이름이면 그 구성원으로 들어갑니다.
+        못 먹는 재료가 든 메뉴에는 ⚠ 주의 표시가 붙어요.</p>
+        <button class="primary-btn" type="submit">들어가기</button>
+      </form>
+
+      <form id="create-form" class="hidden" novalidate>
+        <label for="create-room-name">방 이름</label>
+        <input id="create-room-name" maxlength="40" placeholder="예: 우리집 식탁" required>
+
+        <label for="create-region">우리 동네 (선택)</label>
+        <input id="create-region" maxlength="40" placeholder="예: 양평군 서종면">
+        <p class="hint">동네를 적어 두면 주변 마트·전통시장을 찾아보고 지도로 바로 연결해 드려요.</p>
+
+        <label for="create-servings">기준 인분 <span class="label-sub">— 우리 집이 한 끼에 먹는 총인분</span></label>
+        <div class="calc-row">
+          <span class="calc-label">어른</span>
+          <input id="calc-adults" class="mini-num" type="number" inputmode="numeric" min="0" max="20" step="1" value="2" aria-label="어른 수">
+          <span class="calc-label">명 × 1 + 아이</span>
+          <input id="calc-kids" class="mini-num" type="number" inputmode="numeric" min="0" max="20" step="1" value="2" aria-label="아이 수">
+          <span class="calc-label">명 × 0.7</span>
+          <button type="button" class="mini-btn" data-action="calc-servings">계산</button>
+        </div>
+        <div class="servings-row">
+          <input id="create-servings" type="number" inputmode="numeric" min="1" max="30" step="1" value="4" required aria-label="기준 인분">
+          <span>인분</span>
+        </div>
+
+        <h3 class="form-subtitle">만드는 사람</h3>
+        <label for="create-name">내 이름</label>
+        <input id="create-name" autocomplete="name" maxlength="20" placeholder="예: 상수" required>
+        <label for="create-avoid">못 먹는 재료·알레르기 (선택)</label>
+        <input id="create-avoid" maxlength="200" placeholder="쉼표로 구분 — 예: 땅콩, 새우">
+
+        <label for="create-password">방 비밀번호 (선택)</label>
+        <input id="create-password" type="password" autocomplete="new-password" maxlength="30" placeholder="4자 이상 — 비워 두면 없음">
+        <p class="hint">방 코드를 아는 가족이면 들어올 수 있어요. 비밀번호를 정하면 방 코드와 함께 입력해야 들어옵니다.</p>
+        <button class="primary-btn" type="submit">방 만들기</button>
+      </form>
+    </div>
+    <p class="copyright">가족끼리 쓰는 작은 식탁 보드 · 이메일·전화번호는 받지 않습니다.</p>
+  </section>
+
+  <!-- 앱 화면 -->
+  <section id="view-app" class="view hidden">
+    <main id="tab-body"></main>
+  </section>
+</div>
+
+<nav id="bottom-nav" class="hidden" aria-label="주요 메뉴">
+  <button type="button" data-action="tab" data-tab="plan"><span class="nav-icon">🍱</span>식단</button>
+  <button type="button" data-action="tab" data-tab="recipes"><span class="nav-icon">📖</span>레시피</button>
+  <button type="button" data-action="tab" data-tab="shopping"><span class="nav-icon">🛒</span>장보기</button>
+  <button type="button" data-action="tab" data-tab="family"><span class="nav-icon">👪</span>가족</button>
+</nav>
+
+<div id="sheet-backdrop" class="sheet-backdrop hidden">
+  <div id="sheet" class="sheet" role="dialog" aria-modal="true" aria-label="상세 창"></div>
+</div>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+<datalist id="unit-list">
+  <option value="g"></option><option value="kg"></option><option value="ml"></option><option value="L"></option>
+  <option value="개"></option><option value="모"></option><option value="대"></option><option value="마리"></option>
+  <option value="봉"></option><option value="장"></option><option value="쪽"></option><option value="통"></option>
+  <option value="컵"></option><option value="공기"></option><option value="큰술"></option><option value="작은술"></option>
+  <option value="줌"></option><option value="알"></option><option value="팩"></option><option value="캔"></option>
+</datalist>
+
+<script src="/app.js" defer></script>
+</body>
+</html>
