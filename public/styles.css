@@ -198,8 +198,8 @@ h2.section-title { font-size: 1.3125rem; margin: 16px 2px 4px; color: var(--acce
 .day-head { display: flex; align-items: center; gap: 8px; padding-bottom: 6px; border-bottom: 1px dashed var(--border); margin-bottom: 6px; }
 .day-name { font-weight: 800; font-size: 0.9375rem; color: var(--accent-dark); }
 .day-date { color: var(--muted); font-size: 0.8125rem; }
-.slot-row { display: flex; align-items: flex-start; gap: 8px; padding: 5px 0; }
-.slot-label { flex: 0 0 58px; font-size: 0.78125rem; color: var(--muted); font-weight: 700; padding-top: 6px; }
+.slot-row { display: flex; flex-direction: column; align-items: stretch; gap: 4px; padding: 5px 0; }
+.slot-label { font-size: 0.8125rem; color: var(--muted); font-weight: 700; padding-top: 2px; overflow-wrap: anywhere; }
 .slot-meals { flex: 1; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; min-height: 32px; }
 .meal-chip {
   display: inline-flex; align-items: stretch; border-radius: 999px; overflow: hidden;
@@ -220,13 +220,26 @@ h2.section-title { font-size: 1.3125rem; margin: 16px 2px 4px; color: var(--acce
   width: 32px; height: 32px; font-size: 1rem; line-height: 1; cursor: pointer; font-family: inherit;
 }
 
-.quick-slot-row {
-  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; background: var(--card);
-  border: 1px solid var(--border); border-radius: 12px; padding: 8px 10px; margin-bottom: 10px;
+.vote-tools {
+  display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap;
+  margin-bottom: 10px;
 }
-.quick-slot-label { margin: 0; font-size: 0.8125rem; }
-.quick-slot-row select { width: auto; margin: 0; padding: 7px 10px; font-size: 0.875rem; flex: 0 0 auto; }
-.quick-slot-row .secondary-btn { margin-left: auto; }
+/* 메뉴 제안: 투표 영역에서 가장 먼저 눈에 띄게 진한 파란 바탕에 흰 글씨로 */
+.propose-btn {
+  border: 0; background: #1d4ed8; color: #fff; font-family: inherit;
+  font-size: 0.9375rem; font-weight: 800; line-height: 1.4;
+  padding: 11px 18px; min-height: 44px; border-radius: 999px; cursor: pointer;
+  max-width: 100%; overflow-wrap: anywhere; white-space: normal;
+  box-shadow: 0 4px 14px rgba(29, 78, 216, 0.35);
+  transition: background 0.15s ease, transform 0.1s ease, box-shadow 0.15s ease;
+  -webkit-tap-highlight-color: transparent; touch-action: manipulation;
+}
+.propose-btn:hover { background: #1e40af; }
+.propose-btn:active {
+  background: #1e3a8a; transform: scale(0.97);
+  box-shadow: 0 2px 8px rgba(29, 78, 216, 0.35);
+}
+.propose-btn:focus-visible { outline: 3px solid #93c5fd; outline-offset: 2px; }
 
 .vote-list { display: flex; flex-direction: column; gap: 9px; }
 .vote-card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 11px 12px; }
@@ -586,7 +599,7 @@ input:disabled, button:disabled { opacity: 0.55; cursor: not-allowed; }
 .danger-zone .card-title { color: var(--red); }
 .member-actions { display: flex; flex-direction: column; gap: 5px; flex: 0 0 auto; align-items: flex-end; }
 .sheet-divider { border-top: 1px solid var(--border); margin-top: 16px; padding-top: 6px; }
-.plan-tools { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 2px 10px; }
+.plan-tools { display: flex; flex-wrap: wrap; gap: 6px; margin: 18px 2px 10px; }
 .lazy-photo { background: #f6f4ec; }
 
 /* ============================================================
@@ -672,7 +685,7 @@ label, .hint, .empty, .notice-box, .owner-only-note, .copyright { overflow-wrap:
 .week-info { flex: 1 1 8rem; }
 .week-title, .week-sub { overflow-wrap: anywhere; }
 .plan-tools .secondary-btn { flex: 0 1 auto; }
-.slot-label { flex: 0 0 auto; min-width: 3.7em; }
+.slot-label { min-width: 0; }
 .slot-meals { min-width: 0; }
 .meal-chip { border-radius: 14px; max-width: 100%; }
 .meal-chip-title {
@@ -682,8 +695,6 @@ label, .hint, .empty, .notice-box, .owner-only-note, .copyright { overflow-wrap:
 }
 .meal-chip-x { flex: 0 0 auto; align-self: flex-start; }
 .add-meal-btn { flex: 0 0 auto; }
-.quick-slot-row select { flex: 0 1 auto; min-width: 4.9em; }
-.quick-slot-label { overflow-wrap: anywhere; }
 .vote-title, .vote-meta { overflow-wrap: anywhere; }
 .vote-place { flex-wrap: wrap; }
 .vote-place-label { white-space: normal; flex: 0 1 auto; overflow-wrap: anywhere; }
@@ -816,7 +827,6 @@ label, .hint, .empty, .notice-box, .owner-only-note, .copyright { overflow-wrap:
 .badge, .warn-chip, .avoid-chip, .cat-chip, .reason-chip, .src-chip, .me-chip {
   border-radius: 14px;
 }
-.quick-slot-row select { min-width: 5.6em; }
 .recipe-toolbar { gap: 6px; }
 .plaza-sort { padding-left: 8px; padding-right: 8px; }
 .comment-form .primary-btn { flex: 0 1 auto; }

@@ -273,7 +273,7 @@ test("방 격리: 다른 방 데이터에는 접근할 수 없다", async (t) =>
   assert.equal((await call(env, "PATCH", `/api/members/${s1.me.id}`, { cookie: r2.cookie, body: { name: "x" } })).status, 404);
 
   const plan = await call(env, "POST", "/api/meal-plans", {
-    cookie: r1.cookie, body: { weekStart: s1.weekStart, dayOfWeek: 0, slot: "dinner", recipeId: recipe1.id },
+    cookie: r1.cookie, body: { weekStart: s1.weekStart, dayOfWeek: 0, slot: "together", recipeId: recipe1.id },
   });
   assert.equal(plan.status, 201);
   assert.equal((await call(env, "DELETE", `/api/meal-plans/${plan.data.entry.id}`, { cookie: r2.cookie })).status, 404);
@@ -345,7 +345,7 @@ test("레시피 CRUD·검증, 삭제 시 식단·투표 정리", async (t) => {
   await call(env, "POST", `/api/recipes/${madeRecipe.id}/vote`, { cookie, body: {} });
   await call(env, "POST", `/api/recipes/${madeRecipe.id}/vote`, { cookie: join.cookie, body: {} });
   const plan = await call(env, "POST", "/api/meal-plans", {
-    cookie, body: { weekStart: state0.weekStart, dayOfWeek: 2, slot: "dinner", recipeId: madeRecipe.id },
+    cookie, body: { weekStart: state0.weekStart, dayOfWeek: 2, slot: "together", recipeId: madeRecipe.id },
   });
   assert.equal(plan.status, 201);
 
@@ -402,30 +402,35 @@ test("주간 식단 배치·해제와 검증", async (t) => {
   const b = findRecipe(s0, "된장찌개");
   const week = s0.weekStart;
 
-  const p1 = await call(env, "POST", "/api/meal-plans", { cookie, body: { weekStart: week, dayOfWeek: 0, slot: "dinner", recipeId: a.id } });
+  const p1 = await call(env, "POST", "/api/meal-plans", { cookie, body: { weekStart: week, dayOfWeek: 0, slot: "together", recipeId: a.id } });
   assert.equal(p1.status, 201);
   assert.equal(p1.data.existed, false);
   assert.equal(p1.data.entry.dayOfWeek, 0);
-  assert.equal(p1.data.entry.slot, "dinner");
+  assert.equal(p1.data.entry.slot, "together");
 
-  // 같은 메뉴를 같은 끼니에 또 넣으면 중복 없이 기존 항목 반환
-  const p2 = await call(env, "POST", "/api/meal-plans", { cookie, body: { weekStart: week, dayOfWeek: 0, slot: "dinner", recipeId: a.id } });
+  // 같은 메뉴를 같은 날 같이 먹는 한 끼에 또 넣으면 중복 없이 기존 항목 반환
+  const p2 = await call(env, "POST", "/api/meal-plans", { cookie, body: { weekStart: week, dayOfWeek: 0, slot: "together", recipeId: a.id } });
   assert.equal(p2.status, 200);
   assert.equal(p2.data.existed, true);
   assert.equal(p2.data.entry.id, p1.data.entry.id);
 
-  // 한 끼니에 다른 메뉴를 추가로 배치 가능 (국 + 찌개 등)
-  const p3 = await call(env, "POST", "/api/meal-plans", { cookie, body: { weekStart: week, dayOfWeek: 0, slot: "dinner", recipeId: b.id } });
+  // 같이 먹는 한 끼에 다른 메뉴를 추가로 배치 가능 (국 + 찌개 등)
+  const p3 = await call(env, "POST", "/api/meal-plans", { cookie, body: { weekStart: week, dayOfWeek: 0, slot: "together", recipeId: b.id } });
   assert.equal(p3.status, 201);
 
   // 날짜 정규화: 수요일을 보내도 그 주 월요일 기준으로 저장
   const wed = addDaysStr(week, 2);
-  const p4 = await call(env, "POST", "/api/meal-plans", { cookie, body: { weekStart: wed, dayOfWeek: 6, slot: "lunch", recipeId: a.id } });
+  const p4 = await call(env, "POST", "/api/meal-plans", { cookie, body: { weekStart: wed, dayOfWeek: 6, slot: "together", recipeId: a.id } });
   assert.equal(p4.status, 201);
 
-  assert.equal((await call(env, "POST", "/api/meal-plans", { cookie, body: { weekStart: week, dayOfWeek: 7, slot: "dinner", recipeId: a.id } })).status, 400);
+  assert.equal((await call(env, "POST", "/api/meal-plans", { cookie, body: { weekStart: week, dayOfWeek: 7, slot: "together", recipeId: a.id } })).status, 400);
   assert.equal((await call(env, "POST", "/api/meal-plans", { cookie, body: { weekStart: week, dayOfWeek: 0, slot: "brunch", recipeId: a.id } })).status, 400);
-  assert.equal((await call(env, "POST", "/api/meal-plans", { cookie, body: { weekStart: week, dayOfWeek: 0, slot: "dinner", recipeId: "0".repeat(32) } })).status, 404);
+  // 예전 화면이 보내는 아침·점심·저녁 값도 같이 먹는 한 끼로 통합된다
+  const legacy = await call(env, "POST", "/api/meal-plans", { cookie, body: { weekStart: week, dayOfWeek: 0, slot: "dinner", recipeId: a.id } });
+  assert.equal(legacy.status, 200);
+  assert.equal(legacy.data.existed, true);
+  assert.equal(legacy.data.entry.slot, "together");
+  assert.equal((await call(env, "POST", "/api/meal-plans", { cookie, body: { weekStart: week, dayOfWeek: 0, slot: "together", recipeId: "0".repeat(32) } })).status, 404);
 
   const s1 = await getState(env, cookie, week);
   assert.equal(s1.mealPlans.length, 3);
@@ -456,9 +461,9 @@ test("장보기 자동 합산: 같은 재료+단위 합치기, 상태 유지, �
   const kimchi = findRecipe(s0, "김치찌개");
 
   // 제육볶음 2끼 + 김치찌개 1끼
-  await call(env, "POST", "/api/meal-plans", { cookie, body: { weekStart: week, dayOfWeek: 0, slot: "dinner", recipeId: jeyuk.id } });
-  await call(env, "POST", "/api/meal-plans", { cookie, body: { weekStart: week, dayOfWeek: 1, slot: "dinner", recipeId: jeyuk.id } });
-  await call(env, "POST", "/api/meal-plans", { cookie, body: { weekStart: week, dayOfWeek: 2, slot: "dinner", recipeId: kimchi.id } });
+  await call(env, "POST", "/api/meal-plans", { cookie, body: { weekStart: week, dayOfWeek: 0, slot: "together", recipeId: jeyuk.id } });
+  await call(env, "POST", "/api/meal-plans", { cookie, body: { weekStart: week, dayOfWeek: 1, slot: "together", recipeId: jeyuk.id } });
+  await call(env, "POST", "/api/meal-plans", { cookie, body: { weekStart: week, dayOfWeek: 2, slot: "together", recipeId: kimchi.id } });
 
   const gen = await call(env, "POST", "/api/shopping/generate", { cookie, body: { weekStart: week } });
   assert.equal(gen.status, 200);
@@ -561,8 +566,8 @@ test("기준 인분 변경: 레시피 환산 즉시 반영 + 장보기 자동 �
   const week = s0.weekStart;
   const jeyuk = findRecipe(s0, "제육볶음");
   const kimchi = findRecipe(s0, "김치찌개");
-  await call(env, "POST", "/api/meal-plans", { cookie, body: { weekStart: week, dayOfWeek: 0, slot: "dinner", recipeId: jeyuk.id } });
-  await call(env, "POST", "/api/meal-plans", { cookie, body: { weekStart: week, dayOfWeek: 1, slot: "dinner", recipeId: kimchi.id } });
+  await call(env, "POST", "/api/meal-plans", { cookie, body: { weekStart: week, dayOfWeek: 0, slot: "together", recipeId: jeyuk.id } });
+  await call(env, "POST", "/api/meal-plans", { cookie, body: { weekStart: week, dayOfWeek: 1, slot: "together", recipeId: kimchi.id } });
   await call(env, "POST", "/api/shopping/generate", { cookie, body: { weekStart: week } });
   const st1 = await getState(env, cookie, week);
   const onion1 = st1.shopping.find((i) => i.name === "양파");
@@ -601,7 +606,7 @@ test("가격·구매 이력: 구매 완료 기록, 최근 구매가 자동 반�
   const s0 = await getState(env, cookie);
   const week = s0.weekStart;
   const jeyuk = findRecipe(s0, "제육볶음");
-  await call(env, "POST", "/api/meal-plans", { cookie, body: { weekStart: week, dayOfWeek: 0, slot: "dinner", recipeId: jeyuk.id } });
+  await call(env, "POST", "/api/meal-plans", { cookie, body: { weekStart: week, dayOfWeek: 0, slot: "together", recipeId: jeyuk.id } });
   await call(env, "POST", "/api/shopping/generate", { cookie, body: { weekStart: week } });
 
   const market = await call(env, "POST", "/api/stores", { cookie, body: { name: "서종시장", type: "traditional_market", categories: ["produce", "meat_egg"] } });
@@ -1610,7 +1615,7 @@ test("장보기 정확도: 단위 환산·동의어·수동 병합·소량 재�
   ]);
   const r3 = await mk("소량 테스트", [{ name: "후춧가루", qty: 0.5, unit: "작은술" }], 30);
   for (const [i, r] of [r1, r2, r3].entries()) {
-    await call(env, "POST", "/api/meal-plans", { cookie, body: { weekStart: week, dayOfWeek: i, slot: "dinner", recipeId: r.id } });
+    await call(env, "POST", "/api/meal-plans", { cookie, body: { weekStart: week, dayOfWeek: i, slot: "together", recipeId: r.id } });
   }
   // 자동 합산 전에 수동으로 계란 10개를 넣어 두면 한 줄로 합쳐진다
   const manual = await call(env, "POST", "/api/shopping/items", { cookie, body: { weekStart: week, name: "계란", qty: 10, unit: "개" } });
@@ -1646,7 +1651,7 @@ test("투표 주별 분리와 지난주 식단 복사", async (t) => {
   const nextWeekDate = new Date(Date.parse(week) + 7 * 86400000).toISOString().slice(0, 10);
   const rec = findRecipe(state0, "제육볶음");
   await call(env, "POST", `/api/recipes/${rec.id}/vote`, { cookie, body: { weekStart: week } });
-  await call(env, "POST", "/api/meal-plans", { cookie, body: { weekStart: week, dayOfWeek: 0, slot: "dinner", recipeId: rec.id } });
+  await call(env, "POST", "/api/meal-plans", { cookie, body: { weekStart: week, dayOfWeek: 0, slot: "together", recipeId: rec.id } });
 
   // 다음 주에는 지난주 표가 보이지 않는다
   const nextState = await getState(env, cookie, nextWeekDate);
@@ -1839,4 +1844,73 @@ test("정적 검증: 프론트/백엔드 공유 API 경로 일치, CSP·XSS 안�
   assert.ok(appJs.includes("params.set(\"category\", state.plazaCategory)"), "공유 광장 category 쿼리 전달");
   assert.ok(appJs.includes("recipeCategory: \"전체\"") && appJs.includes("plazaCategory: \"전체\""), "분류 필터 상태(전체 기본값)");
   assert.ok(/category-chips/.test(fs.readFileSync(path.join(__dirname, "../public/styles.css"), "utf8")), "분류 칩 스타일");
+});
+
+test("예전 3끼 식단이 있는 DB도 같이 먹는 한 끼로 보강돼 식단이 보인다", async (t) => {
+  // 아침·점심·저녁 CHECK가 있던 예전 meal_plans 스키마를 흉내 낸다.
+  const oldSchema = schemaSql.replace(
+    "slot TEXT NOT NULL DEFAULT 'together' CHECK (slot = 'together'), -- 하루 한 끼(같이 먹는 한 끼)만 둔다",
+    "slot TEXT NOT NULL CHECK (slot IN ('breakfast', 'lunch', 'dinner')),");
+  assert.ok(oldSchema.includes("'breakfast'"), "예전 스키마 시뮬레이션");
+  const DB = await openDb(oldSchema);
+  t.after(() => DB.close());
+  const env = { DB };
+  const now = new Date().toISOString();
+  const roomId = "a".repeat(32), memberId = "b".repeat(32);
+  const recipeA = "c".repeat(32), recipeB = "d".repeat(32);
+  const token = "e".repeat(64);
+  const tokenHash = createHash("sha256").update(token).digest("hex");
+  const insert = (sql, ...args) => DB.prepare(sql).bind(...args).run();
+  await insert("INSERT INTO rooms (id, name, code, region, base_servings, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+    roomId, "예전 방", "ABC234", "", 9, now);
+  await insert("INSERT INTO members (id, room_id, name, name_norm, role, avoid, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    memberId, roomId, "상수", "상수", "owner", "[]", now);
+  await insert("INSERT INTO sessions (token_hash, member_id, room_id, expires_at, created_at) VALUES (?, ?, ?, ?, ?)",
+    tokenHash, memberId, roomId, new Date(Date.now() + 86400000).toISOString(), now);
+  for (const [id, title] of [[recipeA, "제육볶음"], [recipeB, "된장찌개"]]) {
+    await insert("INSERT INTO recipes (id, room_id, title, base_servings, ingredients, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      id, roomId, title, 4, "[]", now, now);
+  }
+  // 월요일 아침·점심·저녁 + 화요일 저녁. 월요일 제육볶음은 아침·저녁 중복이다.
+  const week = "2026-12-14";
+  const plans = [
+    ["1".repeat(32), 0, "breakfast", recipeA],
+    ["2".repeat(32), 0, "lunch", recipeB],
+    ["3".repeat(32), 0, "dinner", recipeA],
+    ["4".repeat(32), 1, "dinner", recipeB],
+  ];
+  for (const [id, day, slot, recipeId] of plans) {
+    await insert("INSERT INTO meal_plans (id, room_id, week_start, day_of_week, slot, recipe_id, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      id, roomId, week, day, slot, recipeId, memberId, now);
+  }
+
+  const state = await getState(env, `fmb_session=${token}`, week);
+  // 같은 날 메뉴는 모두 남고, 같은 메뉴 중복만 하나로 합쳐진다.
+  assert.equal(state.mealPlans.length, 3);
+  assert.ok(state.mealPlans.every((p) => p.slot === "together"));
+  assert.deepEqual(state.mealPlans.map((p) => [p.dayOfWeek, p.recipeId]),
+    [[0, recipeA], [0, recipeB], [1, recipeB]]);
+
+  // 보강 뒤에도 새 배치·지난주 복사가 한 끼 구조로 동작한다.
+  const added = await call(env, "POST", "/api/meal-plans", {
+    cookie: `fmb_session=${token}`,
+    body: { weekStart: week, dayOfWeek: 2, slot: "together", recipeId: recipeA },
+  });
+  assert.equal(added.status, 201);
+  const copied = await call(env, "POST", "/api/meal-plans/copy-previous-week", {
+    cookie: `fmb_session=${token}`, body: { weekStart: addDaysStr(week, 7) },
+  });
+  assert.equal(copied.status, 200);
+  assert.equal(copied.data.copied, 4);
+});
+
+test("식단 탭 화면 구조: 투표가 위, 같이 먹는 한 끼가 아래", async () => {
+  const appJs = fs.readFileSync(path.join(__dirname, "../public/app.js"), "utf8");
+  const voteIdx = appJs.indexOf("먹고 싶은 메뉴 투표");
+  const planIdx = appJs.indexOf("이번 주 같이 먹는 한 끼");
+  assert.ok(voteIdx !== -1 && planIdx !== -1 && voteIdx < planIdx, "투표 섹션이 식단 섹션보다 먼저 렌더링된다");
+  assert.ok(appJs.includes("같이 먹는 한 끼에 넣기"), "투표 카드 배치 문구");
+  assert.ok(appJs.includes("하루 한 끼는 가족이 같이 먹어요"), "한 끼 의미 문구");
+  assert.ok(!appJs.includes('id="quick-slot"'), "끼니 선택 드롭다운 제거");
+  assert.ok(!appJs.includes('"breakfast"') && !appJs.includes('"lunch"') && !appJs.includes('"dinner"'), "프론트에 아침·점심·저녁 끼니 없음");
 });

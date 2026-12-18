@@ -33,7 +33,9 @@ const MAX_COMMENT_LENGTH = 500;
 const MAX_COMMENTS_PER_RECIPE = 500;
 const MAX_SHARED_LIST = 100;
 
-const SLOT_VALUES = ["breakfast", "lunch", "dinner"];
+// 식단은 하루 한 끼('같이 먹는 한 끼')만 둔다. 예전 화면이 보내는 아침·점심·저녁 값도 같은 한 끼로 받아 준다.
+const TOGETHER_SLOT = "together";
+const SLOT_VALUES = [TOGETHER_SLOT, "breakfast", "lunch", "dinner"];
 const STORE_TYPES = [
   { key: "traditional_market", label: "전통시장" },
   { key: "mart", label: "대형마트" },
@@ -558,6 +560,29 @@ function ensureShareSchema(env) {
       await run(env, "CREATE INDEX IF NOT EXISTS idx_votes_room ON menu_votes(room_id)");
       await run(env, "CREATE INDEX IF NOT EXISTS idx_votes_recipe ON menu_votes(recipe_id)");
       await run(env, "CREATE INDEX IF NOT EXISTS idx_votes_week ON menu_votes(room_id, week_start)");
+    }
+    // 예전 meal_plans(아침·점심·저녁 CHECK)는 하루 한 끼('together') 구조로 다시 만든다.
+    // 같은 날 여러 끼니에 있던 메뉴는 모두 '같이 먹는 한 끼'에 남기고,
+    // 같은 메뉴가 같은 날 여러 끼니에 중복돼 있으면 하나로 합친다(INSERT OR IGNORE).
+    const planTable = await first(env, "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'meal_plans'");
+    if (planTable && /breakfast/.test(planTable.sql || "")) {
+      await run(env, `CREATE TABLE meal_plans_new (
+        id TEXT PRIMARY KEY,
+        room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+        week_start TEXT NOT NULL,
+        day_of_week INTEGER NOT NULL CHECK (day_of_week BETWEEN 0 AND 6),
+        slot TEXT NOT NULL DEFAULT 'together' CHECK (slot = 'together'),
+        recipe_id TEXT NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
+        created_by TEXT,
+        created_at TEXT NOT NULL,
+        UNIQUE (room_id, week_start, day_of_week, slot, recipe_id)
+      )`);
+      await run(env, `INSERT OR IGNORE INTO meal_plans_new (id, room_id, week_start, day_of_week, slot, recipe_id, created_by, created_at)
+        SELECT id, room_id, week_start, day_of_week, 'together', recipe_id, created_by, created_at
+        FROM meal_plans ORDER BY created_at ASC, rowid ASC`);
+      await run(env, "DROP TABLE meal_plans");
+      await run(env, "ALTER TABLE meal_plans_new RENAME TO meal_plans");
+      await run(env, "CREATE INDEX IF NOT EXISTS idx_meal_plans_room_week ON meal_plans(room_id, week_start)");
     }
   })().catch((e) => {
     shareSchemaReady.delete(db);
@@ -1178,7 +1203,7 @@ async function handleState(env, auth, url) {
   const commentsByRecipe = new Map(commentRows.map((c) => [c.recipe_id, c.c]));
   const recipes = recipeRows.map((row) => serializeRecipe(row, roomRow, votesByRecipe, members, auth.memberId, commentsByRecipe));
   const planRows = await all(env, `SELECT * FROM meal_plans WHERE room_id = ? AND week_start = ?
-    ORDER BY day_of_week ASC, CASE slot WHEN 'breakfast' THEN 0 WHEN 'lunch' THEN 1 ELSE 2 END, created_at ASC`,
+    ORDER BY day_of_week ASC, created_at ASC, rowid ASC`,
     auth.roomId, weekStart);
   const mealPlans = planRows.map((p) => ({ id: p.id, dayOfWeek: p.day_of_week, slot: p.slot, recipeId: p.recipe_id }));
   const storeRows = await all(env, "SELECT * FROM stores WHERE room_id = ? ORDER BY created_at ASC, rowid ASC", auth.roomId);
@@ -1612,19 +1637,20 @@ async function handleAddMealPlan(request, env, auth) {
   const weekStart = resolveWeek(body.weekStart || null);
   const day = Number(body.dayOfWeek);
   if (!Number.isInteger(day) || day < 0 || day > 6) fail(400, "요일 값이 올바르지 않습니다.");
-  if (!SLOT_VALUES.includes(body.slot)) fail(400, "끼니 값이 올바르지 않습니다.");
+  if (body.slot !== undefined && !SLOT_VALUES.includes(body.slot)) fail(400, "끼니 값이 올바르지 않습니다.");
+  const slot = TOGETHER_SLOT; // 예전 아침·점심·저녁 값도 같이 먹는 한 끼로 통합한다
   const recipe = await first(env, "SELECT id, title FROM recipes WHERE id = ? AND room_id = ?", body.recipeId, auth.roomId);
   if (!recipe) fail(404, "그 메뉴를 찾을 수 없어요.");
 
   const existing = await first(env, `SELECT * FROM meal_plans WHERE room_id = ? AND week_start = ? AND day_of_week = ? AND slot = ? AND recipe_id = ?`,
-    auth.roomId, weekStart, day, body.slot, body.recipeId);
+    auth.roomId, weekStart, day, slot, body.recipeId);
   if (existing) {
     return json({ entry: { id: existing.id, dayOfWeek: existing.day_of_week, slot: existing.slot, recipeId: existing.recipe_id }, existed: true }, 200);
   }
   const id = newId();
   await run(env, `INSERT INTO meal_plans (id, room_id, week_start, day_of_week, slot, recipe_id, created_by, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, id, auth.roomId, weekStart, day, body.slot, body.recipeId, auth.memberId, nowIso());
-  return json({ entry: { id, dayOfWeek: day, slot: body.slot, recipeId: body.recipeId }, existed: false, title: recipe.title }, 201);
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, id, auth.roomId, weekStart, day, slot, body.recipeId, auth.memberId, nowIso());
+  return json({ entry: { id, dayOfWeek: day, slot, recipeId: body.recipeId }, existed: false, title: recipe.title }, 201);
 }
 
 async function handleDeleteMealPlan(env, auth, planId) {
@@ -1638,14 +1664,14 @@ async function handleCopyPreviousWeek(request, env, auth) {
   const body = await readJson(request);
   const weekStart = resolveWeek(body.weekStart || null);
   const prevWeek = addDays(weekStart, -7);
-  const prev = await all(env, "SELECT * FROM meal_plans WHERE room_id = ? AND week_start = ? ORDER BY day_of_week, slot, created_at", auth.roomId, prevWeek);
+  const prev = await all(env, "SELECT * FROM meal_plans WHERE room_id = ? AND week_start = ? ORDER BY day_of_week, created_at, rowid", auth.roomId, prevWeek);
   let copied = 0, skipped = 0;
   for (const plan of prev) {
     const existing = await first(env, `SELECT id FROM meal_plans WHERE room_id = ? AND week_start = ? AND day_of_week = ? AND slot = ? AND recipe_id = ?`,
-      auth.roomId, weekStart, plan.day_of_week, plan.slot, plan.recipe_id);
+      auth.roomId, weekStart, plan.day_of_week, TOGETHER_SLOT, plan.recipe_id);
     if (existing) { skipped++; continue; }
     await run(env, `INSERT INTO meal_plans (id, room_id, week_start, day_of_week, slot, recipe_id, created_by, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, newId(), auth.roomId, weekStart, plan.day_of_week, plan.slot, plan.recipe_id, auth.memberId, nowIso());
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, newId(), auth.roomId, weekStart, plan.day_of_week, TOGETHER_SLOT, plan.recipe_id, auth.memberId, nowIso());
     copied++;
   }
   return json({ weekStart, previousWeekStart: prevWeek, copied, skipped });

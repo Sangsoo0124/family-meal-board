@@ -46,12 +46,9 @@
     return `${s.name} ${s.address || region}`.replace(/\s+/g, " ").trim();
   }
 
-  const SLOT_DEFS = [
-    { key: "breakfast", label: "아침", icon: "🌅" },
-    { key: "lunch", label: "점심", icon: "☀️" },
-    { key: "dinner", label: "저녁", icon: "🌙" },
-  ];
-  const SLOT_LABEL = { breakfast: "아침", lunch: "점심", dinner: "저녁" };
+  // 하루 한 끼만 함께 먹는 식단. 내부 끼니 값은 'together' 하나로 통합한다.
+  const TOGETHER_SLOT = "together";
+  const TOGETHER_LABEL = "같이 먹는 한 끼";
   const DAYS = ["월", "화", "수", "목", "금", "토", "일"];
   const UNIT_PRICE_DEFAULTS = { g: "100g당", ml: "100ml당", ea: "1개당" };
   const DEFAULT_RECIPE_CATEGORIES = ["한식", "중식", "일식", "양식", "분식·간식", "캠핑·야외", "기타"];
@@ -88,7 +85,6 @@
     tab: "plan",         // plan | recipes | shopping | family
     weekStart: null,
     data: null,
-    quickSlot: "dinner",
     recipeQuery: "",
     recipeCategory: "전체", // 우리 집 레시피 분류 필터
     recipesView: "mine", // mine | plaza
@@ -439,52 +435,14 @@
     const d = state.data;
     const recipeById = new Map(d.recipes.map((r) => [r.id, r]));
     const todayIdx = d.weekStart === mondayOfStr(d.today) ? d.todayIndex : -1;
-
-    let html = weekBarHtml();
-    html += `<div class="plan-tools">
-        <button type="button" class="secondary-btn small" data-action="copy-previous-week">지난주 식단 복사</button>
-      </div>
-      <h2 class="section-title">이번 주 식단</h2>
-      <p class="section-sub">요일·끼니별로 메뉴를 배치해 보세요. 메뉴 이름을 누르면 재료와 우리 집 인분 환산량을 볼 수 있어요.</p>
-      <div class="day-list">`;
-
-    for (let i = 0; i < 7; i++) {
-      const dateStr = addDaysStr(d.weekStart, i);
-      const isToday = i === todayIdx;
-      html += `<section class="day-card${isToday ? " today" : ""}">
-        <header class="day-head">
-          <span class="day-name">${DAYS[i]}요일</span>
-          <span class="day-date">${shortDate(dateStr)}</span>
-          ${isToday ? '<span class="badge badge-today">오늘</span>' : ""}
-        </header>`;
-      for (const slot of SLOT_DEFS) {
-        const meals = d.mealPlans.filter((p) => p.dayOfWeek === i && p.slot === slot.key);
-        html += `<div class="slot-row"><div class="slot-label">${slot.icon} ${slot.label}</div><div class="slot-meals">`;
-        for (const p of meals) {
-          const r = recipeById.get(p.recipeId);
-          if (!r) continue;
-          const warn = r.warnings && r.warnings.length > 0;
-          html += `<span class="meal-chip${warn ? " has-warning" : ""}">
-            <button type="button" class="meal-chip-title" data-action="open-recipe" data-id="${r.id}">${warn ? "⚠️ " : ""}${esc(r.title)}</button>
-            <button type="button" class="meal-chip-x" data-action="remove-plan" data-id="${p.id}" aria-label="${esc(r.title)} 식단에서 빼기">×</button>
-          </span>`;
-        }
-        html += `<button type="button" class="add-meal-btn" data-action="open-add-meal" data-day="${i}" data-slot="${slot.key}" aria-label="${DAYS[i]}요일 ${slot.label} 메뉴 추가">＋</button>
-        </div></div>`;
-      }
-      html += `</section>`;
-    }
-    html += `</div>`;
-
     const sorted = [...d.recipes].sort((a, b) => (b.votes.count - a.votes.count) || a.title.localeCompare(b.title, "ko"));
+
+    // 1) 먹고 싶은 메뉴 투표를 먼저 보여 준다.
+    let html = weekBarHtml();
     html += `<h2 class="section-title">먹고 싶은 메뉴 투표</h2>
-      <p class="section-sub">가족이 먹고 싶은 메뉴에 ♥를 눌러 주세요. 다시 누르면 취소돼요. 메뉴 카드의 요일 버튼을 누르면 바로 식단에 들어가요.</p>
-      <div class="quick-slot-row">
-        <label for="quick-slot" class="quick-slot-label">식단에 넣을 끼니</label>
-        <select id="quick-slot" aria-label="식단에 넣을 끼니">
-          ${SLOT_DEFS.map((s) => `<option value="${s.key}"${state.quickSlot === s.key ? " selected" : ""}>${s.label}</option>`).join("")}
-        </select>
-        <button type="button" class="secondary-btn small" data-action="open-propose">＋ 메뉴 제안</button>
+      <p class="section-sub">가족이 먹고 싶은 메뉴에 ♥를 눌러 주세요. 다시 누르면 취소돼요. 메뉴 카드의 요일 버튼을 누르면 그날의 같이 먹는 한 끼에 바로 들어가요.</p>
+      <div class="vote-tools">
+        <button type="button" class="propose-btn" data-action="open-propose">＋ 메뉴 제안</button>
       </div>
       <div class="vote-list">`;
 
@@ -506,12 +464,46 @@
           </div>
         </div>
         <div class="vote-place">
-          <span class="vote-place-label">식단에 넣기</span>
+          <span class="vote-place-label">같이 먹는 한 끼에 넣기</span>
           <div class="day-picker">
-            ${DAYS.map((D, i) => `<button type="button" class="day-pick${i === todayIdx ? " today" : ""}" data-action="quick-place" data-id="${r.id}" data-day="${i}" aria-label="${DAYS[i]}요일 ${SLOT_LABEL[state.quickSlot]}에 넣기">${D}</button>`).join("")}
+            ${DAYS.map((D, i) => `<button type="button" class="day-pick${i === todayIdx ? " today" : ""}" data-action="quick-place" data-id="${r.id}" data-day="${i}" aria-label="${DAYS[i]}요일 같이 먹는 한 끼에 넣기">${D}</button>`).join("")}
           </div>
         </div>
       </article>`;
+    }
+    html += `</div>`;
+
+    // 2) 그 아래에 이번 주 같이 먹는 한 끼(하루 한 끼)를 보여 준다.
+    html += `<div class="plan-tools">
+        <button type="button" class="secondary-btn small" data-action="copy-previous-week">지난주 식단 복사</button>
+      </div>
+      <h2 class="section-title">이번 주 같이 먹는 한 끼</h2>
+      <p class="section-sub">같이 먹는 경우가 많지 않으니, 하루 한 끼는 가족이 같이 먹어요. 메뉴 이름을 누르면 재료와 우리 집 인분 환산량을 볼 수 있어요.</p>
+      <div class="day-list">`;
+
+    for (let i = 0; i < 7; i++) {
+      const dateStr = addDaysStr(d.weekStart, i);
+      const isToday = i === todayIdx;
+      const meals = d.mealPlans.filter((p) => p.dayOfWeek === i);
+      html += `<section class="day-card${isToday ? " today" : ""}">
+        <header class="day-head">
+          <span class="day-name">${DAYS[i]}요일</span>
+          <span class="day-date">${shortDate(dateStr)}</span>
+          ${isToday ? '<span class="badge badge-today">오늘</span>' : ""}
+        </header>
+        <div class="slot-row"><div class="slot-label">🍽️ ${TOGETHER_LABEL}</div><div class="slot-meals">`;
+      for (const p of meals) {
+        const r = recipeById.get(p.recipeId);
+        if (!r) continue;
+        const warn = r.warnings && r.warnings.length > 0;
+        html += `<span class="meal-chip${warn ? " has-warning" : ""}">
+          <button type="button" class="meal-chip-title" data-action="open-recipe" data-id="${r.id}">${warn ? "⚠️ " : ""}${esc(r.title)}</button>
+          <button type="button" class="meal-chip-x" data-action="remove-plan" data-id="${p.id}" aria-label="${esc(r.title)} 식단에서 빼기">×</button>
+        </span>`;
+      }
+      html += `<button type="button" class="add-meal-btn" data-action="open-add-meal" data-day="${i}" aria-label="${DAYS[i]}요일 같이 먹는 한 끼 메뉴 추가">＋</button>
+        </div></div>
+      </section>`;
     }
     html += `</div>`;
     return html;
@@ -1438,17 +1430,17 @@
       </form>`);
   }
 
-  function openAddMealSheet(day, slot) {
+  function openAddMealSheet(day) {
     const d = state.data;
     const sorted = [...d.recipes].sort((a, b) => (b.votes.count - a.votes.count) || a.title.localeCompare(b.title, "ko"));
-    const list = sorted.map((r) => `<button type="button" class="pick-item" data-action="add-meal-pick" data-id="${r.id}" data-day="${day}" data-slot="${slot}">
+    const list = sorted.map((r) => `<button type="button" class="pick-item" data-action="add-meal-pick" data-id="${r.id}" data-day="${day}">
         <span class="pick-main">
           <span class="pick-title">${esc(r.title)}</span>
           <span class="pick-meta">♥ ${r.votes.count}${r.ingredients.length ? "" : " · 재료 없음"}</span>
         </span>
         ${r.warnings.length ? `<span class="warn-chip">⚠ ${r.warnings.map((w) => esc(w.memberName)).join(", ")}</span>` : ""}
       </button>`).join("");
-    openSheet(`${sheetHead(`${DAYS[day]}요일 ${SLOT_LABEL[slot]}에 넣을 메뉴`)}
+    openSheet(`${sheetHead(`${DAYS[day]}요일 같이 먹는 한 끼에 넣을 메뉴`)}
       <div class="sheet-body"><div class="pick-list">${sorted.length ? list : '<div class="empty">메뉴가 없어요. 먼저 ‘메뉴 제안’으로 추가해 주세요.</div>'}</div></div>`);
   }
 
@@ -1997,30 +1989,30 @@
       }
 
       case "open-add-meal":
-        openAddMealSheet(Number(el.dataset.day), el.dataset.slot);
+        openAddMealSheet(Number(el.dataset.day));
         return;
 
       case "add-meal-pick": {
         const day = Number(el.dataset.day);
-        const slot = el.dataset.slot;
+        const slot = TOGETHER_SLOT;
         const recipe = state.data.recipes.find((r) => r.id === el.dataset.id);
         await attempt(async () => {
           await api("POST", "/meal-plans", { weekStart: state.data.weekStart, dayOfWeek: day, slot, recipeId: el.dataset.id });
           closeSheet();
           await refresh();
-          toast(`${recipe ? `‘${recipe.title}’을 ` : ""}${DAYS[day]}요일 ${SLOT_LABEL[slot]}에 넣었어요.`);
+          toast(`${recipe ? `‘${recipe.title}’을 ` : ""}${DAYS[day]}요일 같이 먹는 한 끼에 넣었어요.`);
         });
         return;
       }
 
       case "quick-place": {
         const day = Number(el.dataset.day);
-        const slot = state.quickSlot;
+        const slot = TOGETHER_SLOT;
         const recipe = state.data.recipes.find((r) => r.id === el.dataset.id);
         await attempt(async () => {
           await api("POST", "/meal-plans", { weekStart: state.data.weekStart, dayOfWeek: day, slot, recipeId: el.dataset.id });
           await refresh();
-          toast(`${recipe ? `‘${recipe.title}’을 ` : ""}${DAYS[day]}요일 ${SLOT_LABEL[slot]}에 넣었어요.`);
+          toast(`${recipe ? `‘${recipe.title}’을 ` : ""}${DAYS[day]}요일 같이 먹는 한 끼에 넣었어요.`);
         });
         return;
       }
@@ -2419,11 +2411,6 @@
   document.addEventListener("change", async (e) => {
     const el = e.target;
     if (!el) return;
-    if (el.id === "quick-slot") {
-      state.quickSlot = el.value;
-      renderApp();
-      return;
-    }
     if (el.id === "uc-unit") {
       computeUnitCompare();
       return;

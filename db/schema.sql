@@ -91,7 +91,7 @@ CREATE TABLE IF NOT EXISTS meal_plans (
   room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
   week_start TEXT NOT NULL,               -- 월요일 YYYY-MM-DD
   day_of_week INTEGER NOT NULL CHECK (day_of_week BETWEEN 0 AND 6), -- 0=월 … 6=일
-  slot TEXT NOT NULL CHECK (slot IN ('breakfast', 'lunch', 'dinner')),
+  slot TEXT NOT NULL DEFAULT 'together' CHECK (slot = 'together'), -- 하루 한 끼(같이 먹는 한 끼)만 둔다
   recipe_id TEXT NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
   created_by TEXT,
   created_at TEXT NOT NULL,
