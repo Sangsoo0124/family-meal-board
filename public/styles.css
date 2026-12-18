@@ -160,6 +160,10 @@ h2.section-title { font-size: 21px; margin: 16px 2px 4px; color: var(--accent-da
 .badge-type { background: var(--yellow-soft); color: var(--yellow-ink); }
 .badge-me { background: var(--accent-dark); color: #f2fbf4; }
 .badge-owner { background: var(--accent-soft); color: var(--accent-dark); }
+.badge-shared { background: var(--accent-dark); color: #f2fbf4; }
+.badge-comments { background: #eef2f7; color: #43566d; }
+.badge-fork { background: var(--yellow-soft); color: var(--yellow-ink); }
+.badge-room { background: var(--accent-soft); color: var(--accent-dark); }
 .empty {
   text-align: center; color: var(--muted); font-size: 14px; padding: 26px 12px;
   background: var(--card); border: 1px dashed var(--border); border-radius: 14px; margin-bottom: 14px;
@@ -250,7 +254,11 @@ h2.section-title { font-size: 21px; margin: 16px 2px 4px; color: var(--accent-da
 .day-pick.today { border-color: var(--orange); color: var(--orange); }
 
 /* ---------- 레시피 탭 ---------- */
+.recipe-tabs { margin: 10px 0 12px; }
 .recipe-toolbar { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; }
+.plaza-sort { width: auto; margin: 0; padding: 11px 10px; font-size: 13.5px; flex: 0 0 auto; }
+.shared-card { border-color: #cfe3d6; }
+.shared-preview { margin-top: 4px; }
 .recipe-toolbar input { margin: 0; flex: 1; }
 .recipe-toolbar .primary-btn { flex: 0 0 auto; white-space: nowrap; }
 .recipe-head { display: flex; justify-content: space-between; gap: 8px; }
@@ -271,7 +279,7 @@ h2.section-title { font-size: 21px; margin: 16px 2px 4px; color: var(--accent-da
 .steps { margin: 8px 0 4px; font-size: 13.5px; }
 .steps summary { cursor: pointer; font-weight: 700; color: var(--accent-dark); padding: 4px 0; }
 .steps p, .steps-text { white-space: pre-wrap; margin: 6px 0 0; color: var(--ink); font-size: 13.5px; }
-.card-actions { display: flex; gap: 6px; justify-content: flex-end; margin-top: 10px; }
+.card-actions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; align-items: center; margin-top: 10px; }
 
 /* ---------- 장보기 탭 ---------- */
 .price-summary {
@@ -433,6 +441,20 @@ h2.section-title { font-size: 21px; margin: 16px 2px 4px; color: var(--accent-da
 .created-box { text-align: center; padding-top: 20px; }
 .created-lead { font-size: 20px; font-weight: 800; color: var(--accent-dark); margin: 0 0 4px; }
 .created-box .primary-btn { margin-top: 8px; }
+
+/* ---------- 공유 레시피 상세·댓글 ---------- */
+.comments-section { margin-top: 16px; border-top: 1px solid var(--border); padding-top: 2px; }
+.comment-list { list-style: none; margin: 6px 0 10px; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.comment-item { background: #fbfaf4; border: 1px solid var(--border); border-radius: 12px; padding: 9px 11px; }
+.comment-head { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-bottom: 3px; }
+.comment-author { font-weight: 800; font-size: 13.5px; color: var(--accent-dark); }
+.comment-time { font-size: 11.5px; color: var(--muted); }
+.comment-del { margin-left: auto; padding: 0 2px; font-size: 12px; }
+.comment-content { margin: 0; font-size: 13.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.comment-empty { margin: 8px 0 10px; font-size: 13px; }
+.comment-form { display: flex; gap: 6px; align-items: center; margin: 8px 0 6px; }
+.comment-form input { margin: 0; flex: 1; min-width: 0; }
+.comment-form .primary-btn { flex: 0 0 auto; white-space: nowrap; padding: 11px 12px; font-size: 13.5px; }
 
 .pick-list { display: flex; flex-direction: column; gap: 6px; }
 .pick-item {

@@ -879,3 +879,259 @@ test("입력 검증·정규화: 긴 제목, 태그 수, XSS 문자는 그대로 
   const cleared = await call(env, "PATCH", "/api/room", { cookie, body: { clearPassword: true } });
   assert.equal(cleared.data.room.hasPassword, false);
 });
+
+// ============================================================
+// 방 간 레시피 공유 광장 · 댓글
+// ============================================================
+test("방 간 레시피 공유: 비공개 격리, 공유 토글, 광장 목록·검색, 가져오기(출처·인분 환산)", async (t) => {
+  const env = await newEnv(t);
+  const roomA = await createRoom(env, { roomName: "김씨네 식탁", baseServings: 8, name: "상수" });
+  const roomB = await createRoom(env, { roomName: "이씨네 식탁", baseServings: 6, name: "미영" });
+  const cookieA = roomA.cookie;
+  const cookieB = roomB.cookie;
+
+  // 세션 없이는 공유 API 모두 거부
+  assert.equal((await call(env, "GET", "/api/shared-recipes")).status, 401);
+  assert.equal((await call(env, "POST", `/api/recipes/${"0".repeat(32)}/share`, { body: {} })).status, 401);
+  assert.equal((await call(env, "POST", `/api/shared-recipes/${"0".repeat(32)}/import`, { body: {} })).status, 401);
+  assert.equal((await call(env, "GET", `/api/shared-recipes/${"0".repeat(32)}/comments`)).status, 401);
+  assert.equal((await call(env, "POST", `/api/shared-recipes/${"0".repeat(32)}/comments`, { body: { content: "x" } })).status, 401);
+
+  const made = await call(env, "POST", "/api/recipes", {
+    cookie: cookieA,
+    body: {
+      title: "할머니식 잡채", description: "명절에 꼭 나오는 잡채", baseServings: 4,
+      ingredients: [{ name: "당면", qty: 200, unit: "g" }, { name: "시금치", qty: 100, unit: "g" }, { name: "간장", qty: 2, unit: "큰술" }],
+      steps: "1. 당면을 불린다.\n2. 채소와 함께 볶는다.",
+    },
+  });
+  assert.equal(made.status, 201);
+  const rec = made.data.recipe;
+  assert.equal(rec.isShared, false);
+  assert.equal(rec.forkedFromRoomName, "");
+  assert.equal(rec.commentCount, 0);
+
+  // 비공개 레시피는 다른 방에서 광장·가져오기·댓글로 접근할 수 없다 (404)
+  let listB = await call(env, "GET", "/api/shared-recipes", { cookie: cookieB });
+  assert.equal(listB.status, 200);
+  assert.equal(listB.data.recipes.length, 0);
+  assert.equal((await call(env, "POST", `/api/shared-recipes/${rec.id}/import`, { cookie: cookieB, body: {} })).status, 404);
+  assert.equal((await call(env, "GET", `/api/shared-recipes/${rec.id}/comments`, { cookie: cookieB })).status, 404);
+  assert.equal((await call(env, "POST", `/api/shared-recipes/${rec.id}/comments`, { cookie: cookieB, body: { content: "비공개 댓글" } })).status, 404);
+  assert.equal((await call(env, "DELETE", `/api/shared-recipes/${rec.id}/comments/${"a".repeat(32)}`, { cookie: cookieB })).status, 404);
+  // 다른 방 레시피는 공유 토글도 불가
+  assert.equal((await call(env, "POST", `/api/recipes/${rec.id}/share`, { cookie: cookieB, body: {} })).status, 404);
+
+  // A 방이 공유 토글 → 광장에 노출
+  const shared1 = await call(env, "POST", `/api/recipes/${rec.id}/share`, { cookie: cookieA, body: {} });
+  assert.equal(shared1.status, 200);
+  assert.equal(shared1.data.shared, true);
+  assert.equal(shared1.data.recipe.isShared, true);
+  assert.ok(shared1.data.recipe.sharedAt);
+  assert.equal(findRecipe(await getState(env, cookieA), "할머니식 잡채").isShared, true);
+
+  listB = await call(env, "GET", "/api/shared-recipes", { cookie: cookieB });
+  assert.equal(listB.data.recipes.length, 1);
+  const item = listB.data.recipes[0];
+  assert.equal(item.id, rec.id);
+  assert.equal(item.title, "할머니식 잡채");
+  assert.equal(item.roomName, "김씨네 식탁");
+  assert.equal(item.baseServings, 4);
+  assert.equal(item.myBaseServings, 6);
+  assert.equal(item.factor, 1.5);
+  assert.equal(findIng(item, "당면").qty, 200);
+  assert.equal(findIng(item, "당면").scaledQty, 300);
+  assert.equal(findIng(item, "시금치").scaledQty, 150);
+  assert.equal(findIng(item, "간장").unit, "큰술");
+  assert.equal(item.commentCount, 0);
+  assert.equal(item.isMine, false);
+  assert.ok(item.steps.includes("당면을 불린다"));
+
+  // 자기 방에서는 isMine = true
+  const listA = await call(env, "GET", "/api/shared-recipes", { cookie: cookieA });
+  assert.equal(listA.data.recipes[0].isMine, true);
+
+  // 검색: 제목·재료·방 이름
+  const search = async (q) => (await call(env, "GET", `/api/shared-recipes?q=${encodeURIComponent(q)}`, { cookie: cookieB })).data.recipes;
+  assert.equal((await search("잡채")).length, 1);
+  assert.equal((await search("시금치")).length, 1);
+  assert.equal((await search("김씨네")).length, 1);
+  assert.equal((await search("없는메뉴")).length, 0);
+
+  // B 방으로 가져오기: 복사본 생성, 출처 기록, 기본 비공개, 우리 집 인분 환산
+  const imported = await call(env, "POST", `/api/shared-recipes/${rec.id}/import`, { cookie: cookieB, body: {} });
+  assert.equal(imported.status, 201);
+  const copy = imported.data.recipe;
+  assert.notEqual(copy.id, rec.id);
+  assert.equal(copy.title, "할머니식 잡채");
+  assert.equal(copy.forkedFromRecipeId, rec.id);
+  assert.equal(copy.forkedFromRoomName, "김씨네 식탁");
+  assert.equal(copy.isShared, false);
+  assert.equal(copy.baseServings, 4);
+  assert.equal(copy.factor, 1.5);
+  assert.equal(findIng(copy, "당면").qty, 200);
+  assert.equal(findIng(copy, "당면").scaledQty, 300);
+  assert.equal(imported.data.sourceRoomName, "김씨네 식탁");
+
+  const stB = await getState(env, cookieB);
+  const forked = findRecipe(stB, "할머니식 잡채");
+  assert.ok(forked, "가져온 레시피가 우리 방 목록에 있어야 한다");
+  assert.equal(forked.forkedFromRoomName, "김씨네 식탁");
+  assert.equal(forked.isShared, false);
+  assert.equal(stB.recipes.length, 9); // 시드 8 + 가져온 1
+
+  // 같은 레시피를 다시 가져오면 이름이 겹치지 않게 출처 방 이름이 붙는다
+  const imported2 = await call(env, "POST", `/api/shared-recipes/${rec.id}/import`, { cookie: cookieB, body: {} });
+  assert.equal(imported2.status, 201);
+  assert.notEqual(imported2.data.recipe.title, "할머니식 잡채");
+  assert.ok(imported2.data.recipe.title.includes("김씨네 식탁"));
+  assert.equal(imported2.data.recipe.forkedFromRoomName, "김씨네 식탁");
+
+  // 가져온 레시피는 우리 방에서 자유롭게 수정 가능
+  const edited = await call(env, "PATCH", `/api/recipes/${copy.id}`, { cookie: cookieB, body: { title: "우리집 잡채" } });
+  assert.equal(edited.status, 200);
+  assert.equal(edited.data.recipe.forkedFromRoomName, "김씨네 식탁");
+  assert.equal(edited.data.recipe.isShared, false);
+
+  // 자기 방이 이미 가진 레시피는 가져오기 불가
+  assert.equal((await call(env, "POST", `/api/shared-recipes/${rec.id}/import`, { cookie: cookieA, body: {} })).status, 400);
+
+  // 공유 해제 → 광장·가져오기 다시 차단
+  const shared2 = await call(env, "POST", `/api/recipes/${rec.id}/share`, { cookie: cookieA, body: {} });
+  assert.equal(shared2.data.shared, false);
+  assert.equal(shared2.data.recipe.isShared, false);
+  assert.equal(shared2.data.sharedAt, null);
+  listB = await call(env, "GET", "/api/shared-recipes", { cookie: cookieB });
+  assert.equal(listB.data.recipes.length, 0);
+  assert.equal((await call(env, "POST", `/api/shared-recipes/${rec.id}/import`, { cookie: cookieB, body: {} })).status, 404);
+
+  // 명시적 shared 값으로도 토글 가능
+  assert.equal((await call(env, "POST", `/api/recipes/${rec.id}/share`, { cookie: cookieA, body: { shared: true } })).data.shared, true);
+  assert.equal((await call(env, "POST", `/api/recipes/${rec.id}/share`, { cookie: cookieA, body: { shared: true } })).data.shared, true);
+  assert.equal((await call(env, "POST", `/api/recipes/${rec.id}/share`, { cookie: cookieA, body: { shared: false } })).data.shared, false);
+});
+
+test("공유 레시피 댓글: 작성·조회·삭제 권한(403)·공유 해제 시 차단", async (t) => {
+  const env = await newEnv(t);
+  const roomA = await createRoom(env, { roomName: "김씨네 식탁", baseServings: 8, name: "상수" });
+  const roomB = await createRoom(env, { roomName: "이씨네 식탁", baseServings: 6, name: "미영" });
+  const cookieA = roomA.cookie;
+  const cookieB = roomB.cookie;
+  const joinB = await call(env, "POST", "/api/join", { body: { code: roomB.data.room.code, name: "아들" } });
+  assert.equal(joinB.status, 200);
+
+  const stA = await getState(env, cookieA);
+  const rec = findRecipe(stA, "제육볶음");
+  assert.equal((await call(env, "POST", `/api/recipes/${rec.id}/share`, { cookie: cookieA, body: {} })).status, 200);
+
+  // 댓글 내용 검증
+  assert.equal((await call(env, "POST", `/api/shared-recipes/${rec.id}/comments`, { cookie: cookieB, body: { content: "   " } })).status, 400);
+  assert.equal((await call(env, "POST", `/api/shared-recipes/${rec.id}/comments`, { cookie: cookieB, body: { content: 123 } })).status, 400);
+  assert.equal((await call(env, "POST", `/api/shared-recipes/${rec.id}/comments`, { cookie: cookieB, body: {} })).status, 400);
+  assert.equal((await call(env, "POST", `/api/shared-recipes/${rec.id}/comments`, { cookie: cookieB, body: { content: "가".repeat(501) } })).status, 400);
+  const maxLen = await call(env, "POST", `/api/shared-recipes/${rec.id}/comments`, { cookie: cookieB, body: { content: "가".repeat(500) } });
+  assert.equal(maxLen.status, 201);
+  assert.equal((await call(env, "DELETE", `/api/shared-recipes/${rec.id}/comments/${maxLen.data.comment.id}`, { cookie: cookieB })).status, 200);
+
+  // 작성 (XSS 문자는 원문 저장, 화면에서 이스케이프)
+  const c1 = await call(env, "POST", `/api/shared-recipes/${rec.id}/comments`, {
+    cookie: cookieB, body: { content: "<b>정말 맛있어요</b> 우리 집은 당근 빼요" },
+  });
+  assert.equal(c1.status, 201);
+  const commentB = c1.data.comment;
+  assert.equal(commentB.authorName, "미영");
+  assert.equal(commentB.roomName, "이씨네 식탁");
+  assert.equal(commentB.content, "<b>정말 맛있어요</b> 우리 집은 당근 빼요");
+  assert.equal(commentB.isMine, true);
+  assert.ok(commentB.createdAt);
+
+  const c2 = await call(env, "POST", `/api/shared-recipes/${rec.id}/comments`, {
+    cookie: cookieA, body: { content: "우리 집은 고추장 듬뿍 넣어요" },
+  });
+  assert.equal(c2.status, 201);
+  const commentA = c2.data.comment;
+  assert.equal(commentA.roomName, "김씨네 식탁");
+  assert.equal(commentA.authorName, "상수");
+
+  // 조회: 작성 순서, 방 이름·작성자·본인 여부
+  const listB = await call(env, "GET", `/api/shared-recipes/${rec.id}/comments`, { cookie: cookieB });
+  assert.equal(listB.status, 200);
+  assert.equal(listB.data.count, 2);
+  assert.equal(listB.data.comments[0].id, commentB.id);
+  assert.equal(listB.data.comments[0].isMine, true);
+  assert.equal(listB.data.comments[0].roomName, "이씨네 식탁");
+  assert.equal(listB.data.comments[1].id, commentA.id);
+  assert.equal(listB.data.comments[1].isMine, false);
+  assert.equal(listB.data.comments[1].roomName, "김씨네 식탁");
+
+  const listA = await call(env, "GET", `/api/shared-recipes/${rec.id}/comments`, { cookie: cookieA });
+  assert.equal(listA.data.comments[0].isMine, false);
+  assert.equal(listA.data.comments[1].isMine, true);
+
+  // 광장 목록의 댓글 수·댓글순 정렬
+  const stA2 = await getState(env, cookieA);
+  const curry = findRecipe(stA2, "카레라이스");
+  await call(env, "POST", `/api/recipes/${curry.id}/share`, { cookie: cookieA, body: {} });
+  const plazaLatest = await call(env, "GET", "/api/shared-recipes", { cookie: cookieB });
+  assert.equal(plazaLatest.data.recipes.find((r) => r.id === rec.id).commentCount, 2);
+  assert.equal(plazaLatest.data.recipes.find((r) => r.id === curry.id).commentCount, 0);
+  const plazaByComments = await call(env, "GET", "/api/shared-recipes?sort=comments", { cookie: cookieB });
+  assert.equal(plazaByComments.data.recipes[0].id, rec.id);
+  assert.equal(plazaByComments.data.recipes[1].id, curry.id);
+
+  // 삭제 권한: 타 방·타인·같은 방의 다른 구성원 모두 403
+  assert.equal((await call(env, "DELETE", `/api/shared-recipes/${rec.id}/comments/${commentA.id}`, { cookie: cookieB })).status, 403);
+  assert.equal((await call(env, "DELETE", `/api/shared-recipes/${rec.id}/comments/${commentB.id}`, { cookie: cookieA })).status, 403);
+  assert.equal((await call(env, "DELETE", `/api/shared-recipes/${rec.id}/comments/${commentB.id}`, { cookie: joinB.cookie })).status, 403);
+  assert.equal((await call(env, "DELETE", `/api/shared-recipes/${rec.id}/comments/${"f".repeat(32)}`, { cookie: cookieB })).status, 404);
+
+  // 본인 댓글 삭제
+  const del = await call(env, "DELETE", `/api/shared-recipes/${rec.id}/comments/${commentB.id}`, { cookie: cookieB });
+  assert.equal(del.status, 200);
+  assert.equal((await call(env, "GET", `/api/shared-recipes/${rec.id}/comments`, { cookie: cookieB })).data.count, 1);
+  assert.equal((await call(env, "DELETE", `/api/shared-recipes/${rec.id}/comments/${commentB.id}`, { cookie: cookieB })).status, 404);
+
+  // 공유 해제 시 광장·댓글 접근 차단 (조회·작성·삭제 모두 404)
+  assert.equal((await call(env, "POST", `/api/recipes/${rec.id}/share`, { cookie: cookieA, body: {} })).status, 200);
+  assert.equal((await call(env, "GET", `/api/shared-recipes/${rec.id}/comments`, { cookie: cookieB })).status, 404);
+  assert.equal((await call(env, "GET", `/api/shared-recipes/${rec.id}/comments`, { cookie: cookieA })).status, 404);
+  assert.equal((await call(env, "POST", `/api/shared-recipes/${rec.id}/comments`, { cookie: cookieB, body: { content: "다시 공유 전" } })).status, 404);
+  assert.equal((await call(env, "DELETE", `/api/shared-recipes/${rec.id}/comments/${commentA.id}`, { cookie: cookieA })).status, 404);
+
+  // 다시 공유한 뒤 댓글이 달린 레시피를 삭제해도 오류 없이 정리된다
+  assert.equal((await call(env, "POST", `/api/recipes/${rec.id}/share`, { cookie: cookieA, body: {} })).status, 200);
+  const c3 = await call(env, "POST", `/api/shared-recipes/${rec.id}/comments`, { cookie: cookieB, body: { content: "삭제 전 댓글" } });
+  assert.equal(c3.status, 201);
+  const removed = await call(env, "DELETE", `/api/recipes/${rec.id}`, { cookie: cookieA });
+  assert.equal(removed.status, 200);
+  assert.equal((await call(env, "GET", `/api/shared-recipes/${rec.id}/comments`, { cookie: cookieB })).status, 404);
+  const plazaAfter = await call(env, "GET", "/api/shared-recipes", { cookie: cookieB });
+  assert.equal(plazaAfter.data.recipes.some((r) => r.id === rec.id), false);
+});
+
+test("정적 검증: 프론트/백엔드 공유 API 경로 일치, CSP·XSS 안전 규칙", async () => {
+  const appJs = fs.readFileSync(path.join(__dirname, "../public/app.js"), "utf8");
+  const apiJs = fs.readFileSync(path.join(__dirname, "../functions/api/[[path]].js"), "utf8");
+  const html = fs.readFileSync(path.join(__dirname, "../public/index.html"), "utf8");
+  const headers = fs.readFileSync(path.join(__dirname, "../public/_headers"), "utf8");
+
+  // 프론트가 호출하는 공유 API 경로가 백엔드 라우터에 모두 있다
+  for (const frag of ["/shared-recipes", "/comments", "/share", "/import"]) {
+    assert.ok(appJs.includes(frag), `app.js가 ${frag} 경로를 사용해야 한다`);
+  }
+  for (const frag of ["recipes\\/([0-9a-f]{32})\\/share", "shared-recipes", "\\/import$", "\\/comments$", "comments\\/([0-9a-f]{32})$"]) {
+    assert.ok(apiJs.includes(frag), `백엔드 라우터에 ${frag} 경로가 있어야 한다`);
+  }
+
+  // 인라인 스크립트·이벤트 핸들러·동적 코드 실행 금지 (CSP script-src 'self')
+  assert.ok(!/onclick\s*=|onerror\s*=|onload\s*=/i.test(html), "index.html에 인라인 이벤트 핸들러 금지");
+  assert.ok(!/<script(?![^>]*\bsrc=)/i.test(html), "index.html에 인라인 스크립트 금지");
+  assert.ok(!/onclick\s*=|onerror\s*=|onload\s*=/i.test(appJs), "app.js가 인라인 이벤트 핸들러 문자열을 만들지 않는다");
+  assert.ok(!/\beval\s*\(|new Function\s*\(/.test(appJs), "app.js에 eval/new Function 금지");
+  assert.ok(headers.includes("script-src 'self'") && !headers.includes("unsafe-inline") && !headers.includes("unsafe-eval"),
+    "CSP는 self 스크립트만 허용해야 한다");
+  // 댓글·공유 레시피 등 사용자 입력은 esc()로 이스케이프해 innerHTML에 넣는다
+  assert.ok(appJs.includes("${esc(c.content)}"), "댓글 내용은 esc()로 이스케이프");
+  assert.ok(appJs.includes("${esc(r.roomName)}"), "방 이름은 esc()로 이스케이프");
+  assert.ok(appJs.includes("${esc(c.authorName)}"), "작성자 이름은 esc()로 이스케이프");
+});

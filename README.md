@@ -75,6 +75,17 @@
 - 구성원 목록과 못 먹는 재료·알레르기 관리, 이름 변경
 - 단골 가게 추가·수정·삭제, 주변 가게 찾기
 
+### 6) 방 간 레시피 공유(모두의 레시피)와 댓글
+- 레시피 탭 상단에서 **우리 집 레시피 / 모두의 레시피** 전환
+- 우리 레시피 카드의 `광장에 공유하기`·`공유 내리기`로 공유 상태 토글(공유 중 배지, 댓글 수 표시)
+  - 공유를 내리면 광장 목록과 해당 레시피의 댓글이 함께 가려집니다.
+- `모두의 레시피` 광장: 공유된 모든 방의 레시피를 **최신 공유순 / 댓글 많은 순**으로 탐색·검색(메뉴·재료·방 이름)
+  - 카드와 상세 시트에서 **원조 방 기준 인분 vs 우리 집 기준 인분** 환산 재료를 나란히 비교
+- `우리 방으로 가져오기`: 공유 레시피를 우리 방 레시피로 복사(기본 비공개), `출처: ○○ 방` 표시
+  - 가져온 레시피는 우리 집 기준에 맞게 자유롭게 수정·삭제할 수 있습니다. 이름이 겹치면 자동으로 구분됩니다.
+- 공유 레시피 상세 시트 하단 **댓글**: 작성자 이름·방 이름 배지·작성 시각·내용, 내 댓글만 삭제 가능(타 방·타인 댓글 삭제는 403)
+- 비공개 레시피는 `/api/shared-recipes/:id/...` 접근 시 404로 방 간 데이터 격리를 유지합니다.
+
 ---
 
 ## 파일 구조
@@ -88,8 +99,8 @@ family-meal-board/
 │   ├── _headers            # 보안 헤더 (CSP, HSTS, noindex 등)
 │   └── robots.txt          # 검색엔진 색인 차단
 ├── functions/api/[[path]].js  # Pages Functions API 전체 (인증, 상태, 레시피, 투표, 식단, 장보기, 가격, 가게, 주변검색)
-├── db/schema.sql           # D1 스키마 (rooms, members, sessions, recipes, menu_votes, meal_plans,
-│                           #            stores, shopping_items, price_history + 인덱스)
+├── db/schema.sql           # D1 스키마 (rooms, members, sessions, recipes, recipe_comments, menu_votes,
+│                           #            meal_plans, stores, shopping_items, price_history + 인덱스)
 ├── tests/api.test.mjs      # API 통합 테스트 (node:test)
 ├── tests/sqlite_bridge.py  # Node 20 이하용 sqlite3 브리지 (node:sqlite 없을 때 대체)
 ├── wrangler.toml           # Pages/D1 설정
@@ -104,7 +115,8 @@ family-meal-board/
 | `rooms` | 방(이름, 6자리 코드, 우리 동네, 기준 인분, 선택 비밀번호 해시, 로그인 실패 잠금) |
 | `members` | 방 구성원(이름, 방장 여부, 못 먹는 재료 JSON, 마지막 활동) |
 | `sessions` | 세션 토큰 해시(쿠키 `fmb_session`, 30일) |
-| `recipes` | 레시피(원래 기준 인분, 재료 JSON `[{name, qty, unit}]`, 조리 순서, 시드 여부) |
+| `recipes` | 레시피(원래 기준 인분, 재료 JSON `[{name, qty, unit}]`, 조리 순서, 시드 여부, 공유 여부·공유 시각, 가져온 원본 id·원본 방 이름) |
+| `recipe_comments` | 공유 레시피 댓글(레시피 id, 작성한 방 id·이름, 작성자 id·이름, 내용, 작성 시각) |
 | `menu_votes` | 메뉴 투표(레시피·구성원당 1표) |
 | `meal_plans` | 주간 식단(월요일 기준 주, 요일 0~6, 끼니 breakfast/lunch/dinner, 레시피) |
 | `stores` | 단골 가게(유형, 주력 품목 JSON, 영업시간, 주소, 메모, 지도 좌표/링크) |
@@ -126,6 +138,11 @@ family-meal-board/
 | GET/POST | `/recipes` | 레시피 목록 / 추가 |
 | PATCH/DELETE | `/recipes/:id` | 레시피 수정 / 삭제 |
 | POST | `/recipes/:id/vote` | 투표 토글(`{voted:true/false}`로 지정 가능) |
+| POST | `/recipes/:id/share` | 우리 방 레시피를 광장에 공유/공유 해제 토글(`{shared:true/false}`로 지정 가능) |
+| GET | `/shared-recipes?q=&sort=` | 공유 레시피 광장 목록(최신 공유순/댓글순, 메뉴·재료·방 이름 검색, 우리 집 인분 환산 포함) |
+| POST | `/shared-recipes/:id/import` | 공유 레시피를 우리 방으로 가져오기(출처 기록, 기본 비공개) |
+| GET/POST | `/shared-recipes/:id/comments` | 공유 레시피 댓글 조회 / 작성 |
+| DELETE | `/shared-recipes/:id/comments/:commentId` | 내가 우리 방에서 쓴 댓글만 삭제(타인·타 방 댓글은 403) |
 | POST | `/meal-plans` | 식단 배치(같은 슬롯·메뉴 중복은 기존 항목 반환) |
 | DELETE | `/meal-plans/:id` | 식단에서 빼기 |
 | POST | `/shopping/generate` | 이번 주 식단으로 자동 합산(상태·가격 유지) |
@@ -195,13 +212,16 @@ npm test
 - Node 22 이상에서는 내장 `node:sqlite` 로, 그보다 오래된 Node(20 등)에서는 Python 3 `sqlite3` 브리지
   (`tests/sqlite_bridge.py`)로 D1을 흉내 내어 API 전체를 테스트합니다.
 - 방 생성·입장·비밀번호 잠금, 방 격리, 레시피 CRUD, 투표, 식단, 장보기 합산·상태 유지, 기준 인분 변경 재계산,
-  가격·구매 이력·최근 구매가 반영, 단골 가게·주변 검색(카카오 모의 응답), 알레르기 주의 표시, 입력 검증을 다룹니다.
+  가격·구매 이력·최근 구매가 반영, 단골 가게·주변 검색(카카오 모의 응답), 알레르기 주의 표시, 입력 검증,
+  방 간 레시피 공유·검색·가져오기·댓글 권한/격리를 다룹니다. (프론트/백엔드 라우트 일치·CSP·XSS 정적 검증 포함)
 
 ## 보안·개인정보
 
 - 세션 토큰은 해시만 D1에 저장, 쿠키는 `HttpOnly; SameSite=Lax`, HTTPS 에서 `Secure`
 - 방 비밀번호는 솔트 + PBKDF2(SHA-256, 60,000회) 해시로 저장, 8회 연속 실패 시 5분 잠금
 - 모든 API 는 세션의 방 기준으로 데이터를 격리하며, 다른 방의 id 로 접근하면 404
+- 레시피 공유는 명시적으로 공유한(`is_shared = 1`) 레시피에 한해 방 이름·재료·조리법·댓글만 광장에 노출하며,
+  공유를 내리면 즉시 광장·댓글 접근이 차단됩니다(404). 가게·장보기·가격·구성원 정보는 공유되지 않습니다.
 - 모든 동적 텍스트는 화면 출력 시 HTML 이스케이프(XSS 방지), SQL 은 전부 파라미터 바인딩
 - 보안 헤더(CSP, HSTS, X-Frame-Options, nosniff 등)는 `public/_headers` 에 정의, `noindex` 로 검색 색인 차단
 - 저장 항목: 방 이름·우리 동네, 이름(별명 권장), 못 먹는 재료, 식단·투표·레시피, 장보기·가격 이력, 단골 가게.

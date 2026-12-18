@@ -31,6 +31,12 @@
     if (isNaN(d.getTime())) return "";
     return `${d.getFullYear()}.${pad2(d.getMonth() + 1)}.${pad2(d.getDate())}`;
   }
+  function fmtDateTimeMin(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return "";
+    return `${d.getFullYear()}.${pad2(d.getMonth() + 1)}.${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  }
 
   const kakaoUrl = (q) => `https://map.kakao.com/?q=${encodeURIComponent(q)}`;
   const naverUrl = (q) => `https://map.naver.com/p/search/${encodeURIComponent(q)}`;
@@ -59,6 +65,16 @@
     data: null,
     quickSlot: "dinner",
     recipeQuery: "",
+    recipesView: "mine", // mine | plaza
+    plazaQuery: "",
+    plazaSort: "latest", // latest | comments
+    plaza: null,          // null = 아직 안 불러옴
+    plazaTotal: 0,
+    plazaStale: true,
+    plazaLoading: false,
+    plazaSeq: 0,
+    plazaError: "",
+    sharedDetailId: null,
     shopView: "list",    // list | store
     nearby: null,
     previewCode: null,
@@ -154,6 +170,9 @@
     state.view = "auth";
     state.data = null;
     state.nearby = null;
+    state.plaza = null;
+    state.plazaStale = true;
+    state.recipesView = "mine";
     closeSheet();
     renderRoot();
   }
@@ -186,7 +205,12 @@
     $$("#bottom-nav button").forEach((b) => b.classList.toggle("active", b.dataset.tab === state.tab));
     const body = $("#tab-body");
     if (state.tab === "plan") body.innerHTML = planTabHtml();
-    else if (state.tab === "recipes") body.innerHTML = recipesTabHtml();
+    else if (state.tab === "recipes") {
+      body.innerHTML = recipesTabHtml();
+      if (state.recipesView === "plaza" && (state.plaza === null || state.plazaStale) && !state.plazaLoading) {
+        loadSharedRecipes();
+      }
+    }
     else if (state.tab === "shopping") body.innerHTML = shoppingTabHtml();
     else body.innerHTML = familyTabHtml();
   }
@@ -313,14 +337,107 @@
   // ============================================================
   function recipesTabHtml() {
     const d = state.data;
+    const view = state.recipesView;
+    const seg = `<div class="tabs recipe-tabs" role="tablist" aria-label="레시피 보기">
+        <button type="button" class="tab${view === "mine" ? " active" : ""}" role="tab" aria-selected="${view === "mine"}" data-action="recipes-view" data-view="mine">우리 집 레시피</button>
+        <button type="button" class="tab${view === "plaza" ? " active" : ""}" role="tab" aria-selected="${view === "plaza"}" data-action="recipes-view" data-view="plaza">모두의 레시피</button>
+      </div>`;
+    if (view === "plaza") {
+      return `<h2 class="section-title">레시피·인분 환산</h2>
+        <p class="section-sub">다른 방이 광장에 공유한 레시피를 우리 집 기준 <strong>${d.room.baseServings}인분</strong>으로 환산해 보고, 마음에 들면 우리 방으로 가져올 수 있어요.</p>
+        ${seg}
+        <div class="recipe-toolbar">
+          <input id="plaza-search" type="search" maxlength="60" placeholder="메뉴 이름·재료·방 이름으로 찾기" value="${esc(state.plazaQuery)}" aria-label="공유 레시피 검색">
+          <select id="plaza-sort" class="plaza-sort" aria-label="공유 레시피 정렬">
+            <option value="latest"${state.plazaSort === "latest" ? " selected" : ""}>최신 공유순</option>
+            <option value="comments"${state.plazaSort === "comments" ? " selected" : ""}>댓글 많은 순</option>
+          </select>
+        </div>
+        <div id="plaza-list">${plazaCardsHtml()}</div>
+        <p class="hint center">공유된 레시피는 출처 방 이름과 함께 보여요. 가져온 레시피는 우리 방에서 자유롭게 고칠 수 있어요.</p>`;
+    }
     return `<h2 class="section-title">레시피·인분 환산</h2>
       <p class="section-sub">레시피마다 원래 기준 인분을 우리 집 기준 <strong>${d.room.baseServings}인분</strong>으로 자동 환산해 보여 드려요.</p>
+      ${seg}
       <div class="recipe-toolbar">
         <input id="recipe-search" type="search" maxlength="30" placeholder="메뉴 이름·재료로 찾기" value="${esc(state.recipeQuery)}" aria-label="레시피 검색">
         <button type="button" class="primary-btn small" data-action="open-recipe-form">＋ 새 레시피</button>
       </div>
       <div id="recipe-list">${recipeCardsHtml()}</div>
       <p class="hint center">총 ${d.recipes.length}개 메뉴 · 기준 인분은 가족·설정 탭에서 바꿀 수 있어요.</p>`;
+  }
+
+  async function loadSharedRecipes() {
+    const seq = ++state.plazaSeq;
+    state.plazaLoading = true;
+    state.plazaStale = false;
+    const params = new URLSearchParams();
+    const q = state.plazaQuery.trim();
+    if (q) params.set("q", q);
+    if (state.plazaSort === "comments") params.set("sort", "comments");
+    const qs = params.toString();
+    try {
+      const res = await api("GET", `/shared-recipes${qs ? `?${qs}` : ""}`);
+      if (seq !== state.plazaSeq) return;
+      state.plaza = res.recipes || [];
+      state.plazaTotal = res.total ?? state.plaza.length;
+      state.plazaError = "";
+    } catch (e) {
+      if (seq !== state.plazaSeq) return;
+      if (state.view !== "app") return;
+      state.plazaError = e.message || "공유 레시피를 불러오지 못했어요.";
+      if (state.plaza === null) state.plaza = [];
+    } finally {
+      if (seq === state.plazaSeq) {
+        state.plazaLoading = false;
+        const box = $("#plaza-list");
+        if (box) box.innerHTML = plazaCardsHtml();
+      }
+    }
+  }
+
+  function plazaCardsHtml() {
+    if (state.plazaError) return `<div class="empty">${esc(state.plazaError)}</div>`;
+    if (state.plaza === null) return `<div class="empty">공유 레시피를 불러오는 중…</div>`;
+    const list = state.plaza;
+    if (!list.length) {
+      return `<div class="empty">${state.plazaQuery.trim() ? "검색 결과가 없어요." : "아직 공유된 레시피가 없어요. ‘우리 집 레시피’에서 마음에 드는 메뉴를 광장에 공유해 보세요."}</div>`;
+    }
+    return list.map(sharedRecipeCardHtml).join("");
+  }
+
+  function sharedRecipeCardHtml(r) {
+    const roomBase = state.data.room.baseServings;
+    const preview = r.ingredients.slice(0, 4);
+    const factorText = r.factor === 1 ? "그대로" : `×${fmtQty(r.factor)}`;
+    const previewHtml = preview.length
+      ? `<table class="ing-table shared-preview">
+          <thead><tr><th>재료</th><th>${esc(r.roomName)} ${r.baseServings}인분</th><th>우리 집 ${roomBase}인분</th></tr></thead>
+          <tbody>${preview.map((i) => `<tr><td>${esc(i.name)}</td><td>${fmtQty(i.qty)}${esc(i.unit)}</td><td class="scaled">${fmtQty(i.scaledQty)}${esc(i.unit)}</td></tr>`).join("")}</tbody>
+        </table>
+        ${r.ingredients.length > preview.length ? `<p class="hint">외 ${r.ingredients.length - preview.length}개 재료는 ‘상세 & 댓글’에서 볼 수 있어요.</p>` : ""}`
+      : `<p class="hint">등록된 재료가 없어요.</p>`;
+    return `<article class="card recipe-card shared-card">
+      <div class="recipe-head">
+        <div>
+          <h3 class="recipe-title">${esc(r.title)}</h3>
+          ${r.description ? `<p class="recipe-desc">${esc(r.description)}</p>` : ""}
+        </div>
+      </div>
+      <div class="recipe-meta">
+        <span class="badge badge-room">🏠 ${esc(r.roomName)} 방</span>
+        ${r.isMine ? `<span class="badge badge-me">우리 방</span>` : ""}
+        <span class="badge badge-servings">${r.baseServings}인분 → ${roomBase}인분</span>
+        <span class="badge badge-factor">${factorText}</span>
+        <span class="badge badge-comments">💬 댓글 ${r.commentCount}</span>
+        ${r.forkedFromRoomName ? `<span class="badge badge-fork">출처: ${esc(r.forkedFromRoomName)} 방</span>` : ""}
+      </div>
+      ${previewHtml}
+      <div class="card-actions">
+        <button type="button" class="secondary-btn small" data-action="open-shared-recipe" data-id="${r.id}">상세 & 댓글</button>
+        ${r.isMine ? "" : `<button type="button" class="primary-btn small" data-action="import-shared-recipe" data-id="${r.id}">우리 방으로 가져오기</button>`}
+      </div>
+    </article>`;
   }
 
   function filteredRecipes() {
@@ -341,7 +458,8 @@
     return list.map((r) => recipeCardHtml(r, roomBase)).join("");
   }
 
-  function ingredientTableHtml(r, roomBase) {
+  function ingredientTableHtml(r, roomBase, origLabel) {
+    const origHead = origLabel || `원래 ${r.baseServings}인분`;
     const rows = r.ingredients.length
       ? r.ingredients.map((i) => `<tr>
           <td>${esc(i.name)}</td>
@@ -350,7 +468,7 @@
         </tr>`).join("")
       : `<tr><td colspan="3" class="muted-cell">재료가 아직 없어요. ‘수정’에서 재료를 추가하면 환산과 장보기에 반영돼요.</td></tr>`;
     return `<table class="ing-table">
-      <thead><tr><th>재료</th><th>원래 ${r.baseServings}인분</th><th>우리 집 ${roomBase}인분</th></tr></thead>
+      <thead><tr><th>재료</th><th>${esc(origHead)}</th><th>우리 집 ${roomBase}인분</th></tr></thead>
       <tbody>${rows}</tbody>
     </table>`;
   }
@@ -368,11 +486,15 @@
         <span class="badge badge-servings">${r.baseServings}인분 → ${roomBase}인분</span>
         <span class="badge badge-factor">${factorText}</span>
         ${r.votes.count > 0 ? `<span class="badge badge-votes">♥ ${r.votes.count}</span>` : ""}
+        ${r.isShared ? `<span class="badge badge-shared">공유 중</span>` : ""}
+        ${r.isShared && r.commentCount > 0 ? `<span class="badge badge-comments">💬 ${r.commentCount}</span>` : ""}
+        ${r.forkedFromRoomName ? `<span class="badge badge-fork">출처: ${esc(r.forkedFromRoomName)} 방</span>` : ""}
       </div>
       ${warningsHtml(r)}
       ${ingredientTableHtml(r, roomBase)}
       ${r.steps ? `<details class="steps"><summary>조리 순서</summary><p>${esc(r.steps)}</p></details>` : ""}
       <div class="card-actions">
+        <button type="button" class="secondary-btn small" data-action="toggle-share-recipe" data-id="${r.id}">${r.isShared ? "공유 내리기" : "광장에 공유하기"}</button>
         <button type="button" class="secondary-btn small" data-action="edit-recipe" data-id="${r.id}">수정</button>
         <button type="button" class="danger-btn" data-action="delete-recipe" data-id="${r.id}">삭제</button>
       </div>
@@ -904,6 +1026,7 @@
     $("#sheet-backdrop").classList.add("hidden");
     $("#sheet").innerHTML = "";
     document.body.classList.remove("sheet-open");
+    state.sharedDetailId = null;
   }
 
   function openRecipeDetail(id) {
@@ -916,15 +1039,88 @@
         <div class="recipe-meta">
           <span class="badge badge-servings">${r.baseServings}인분 → ${roomBase}인분</span>
           <span class="badge badge-votes">♥ ${r.votes.count}</span>
+          ${r.isShared ? `<span class="badge badge-shared">공유 중${r.commentCount > 0 ? ` · 💬 ${r.commentCount}` : ""}</span>` : ""}
+          ${r.forkedFromRoomName ? `<span class="badge badge-fork">출처: ${esc(r.forkedFromRoomName)} 방</span>` : ""}
         </div>
         ${warningsHtml(r)}
         ${ingredientTableHtml(r, roomBase)}
         ${r.steps ? `<h4 class="sheet-sub">조리 순서</h4><p class="steps-text">${esc(r.steps)}</p>` : ""}
         <div class="sheet-actions">
           <button type="button" class="secondary-btn" data-action="close-sheet">닫기</button>
+          <button type="button" class="secondary-btn" data-action="toggle-share-recipe" data-id="${r.id}">${r.isShared ? "공유 내리기" : "광장에 공유하기"}</button>
           <button type="button" class="primary-btn" data-action="edit-recipe" data-id="${r.id}">수정</button>
         </div>
       </div>`);
+  }
+
+  function openSharedRecipeDetail(id) {
+    const r = (state.plaza || []).find((x) => x.id === id);
+    if (!r) {
+      toast("공유 레시피를 찾을 수 없어요. 목록을 새로 불러와 주세요.", "err");
+      return;
+    }
+    state.sharedDetailId = id;
+    const roomBase = state.data.room.baseServings;
+    const factorText = r.factor === 1 ? "그대로" : `×${fmtQty(r.factor)}`;
+    openSheet(`${sheetHead(r.title)}
+      <div class="sheet-body">
+        <div class="recipe-meta">
+          <span class="badge badge-room">🏠 ${esc(r.roomName)} 방</span>
+          ${r.isMine ? `<span class="badge badge-me">우리 방</span>` : ""}
+          <span class="badge badge-servings">${r.baseServings}인분 → ${roomBase}인분</span>
+          <span class="badge badge-factor">${factorText}</span>
+          ${r.forkedFromRoomName ? `<span class="badge badge-fork">출처: ${esc(r.forkedFromRoomName)} 방</span>` : ""}
+        </div>
+        ${r.description ? `<p class="recipe-desc">${esc(r.description)}</p>` : ""}
+        <h4 class="sheet-sub">재료 비교 — ${esc(r.roomName)} 방 ${r.baseServings}인분 ↔ 우리 집 ${roomBase}인분</h4>
+        ${ingredientTableHtml(r, roomBase, `${r.roomName} 방 ${r.baseServings}인분`)}
+        ${r.steps ? `<h4 class="sheet-sub">조리 방법·노하우</h4><p class="steps-text">${esc(r.steps)}</p>` : ""}
+        <div class="sheet-actions">
+          <button type="button" class="secondary-btn" data-action="close-sheet">닫기</button>
+          ${r.isMine ? "" : `<button type="button" class="primary-btn" data-action="import-shared-recipe" data-id="${r.id}">우리 방으로 가져오기</button>`}
+        </div>
+        <section class="comments-section">
+          <h4 class="sheet-sub">댓글 <span id="comment-count">${r.commentCount}</span></h4>
+          <div id="comment-list"><p class="muted comment-empty">댓글을 불러오는 중…</p></div>
+          <form id="comment-form" class="comment-form" data-id="${r.id}" novalidate>
+            <input id="comment-input" maxlength="500" autocomplete="off" placeholder="이 레시피에 한마디 남겨 주세요 (500자 이내)" aria-label="댓글 내용">
+            <button type="submit" class="primary-btn small">댓글 등록</button>
+          </form>
+        </section>
+      </div>`);
+    loadSharedComments(id);
+  }
+
+  async function loadSharedComments(recipeId) {
+    try {
+      const res = await api("GET", `/shared-recipes/${recipeId}/comments`);
+      if (state.sharedDetailId !== recipeId) return;
+      renderSharedComments(recipeId, res.comments || []);
+    } catch (e) {
+      if (state.sharedDetailId !== recipeId) return;
+      const box = $("#comment-list");
+      if (box) box.innerHTML = `<p class="muted err-text">${esc(e.message || "댓글을 불러오지 못했어요.")}</p>`;
+    }
+  }
+
+  function renderSharedComments(recipeId, comments) {
+    const box = $("#comment-list");
+    const countEl = $("#comment-count");
+    if (countEl) countEl.textContent = String(comments.length);
+    if (!box) return;
+    if (!comments.length) {
+      box.innerHTML = `<p class="muted comment-empty">아직 댓글이 없어요. 첫 댓글을 남겨 보세요.</p>`;
+      return;
+    }
+    box.innerHTML = `<ul class="comment-list">${comments.map((c) => `<li class="comment-item">
+        <div class="comment-head">
+          <span class="comment-author">${esc(c.authorName)}</span>
+          <span class="badge badge-room">${esc(c.roomName)} 방</span>
+          <span class="comment-time">${esc(fmtDateTimeMin(c.createdAt))}</span>
+          ${c.isMine ? `<button type="button" class="text-btn danger-text comment-del" data-action="delete-shared-comment" data-recipe-id="${recipeId}" data-id="${c.id}">삭제</button>` : ""}
+        </div>
+        <p class="comment-content">${esc(c.content)}</p>
+      </li>`).join("")}</ul>`;
   }
 
   function ingRowHtml(ing) {
@@ -1248,6 +1444,24 @@
       toast(id ? "레시피를 수정했어요." : "새 레시피를 추가했어요.");
     },
 
+    "comment-form": async (form) => {
+      const id = form.dataset.id;
+      const input = $("#comment-input");
+      const content = input ? input.value.trim() : "";
+      if (!content) throw new UserError("댓글 내용을 입력해 주세요.");
+      if ([...content].length > 500) throw new UserError("댓글은 500자 이내로 입력해 주세요.");
+      await api("POST", `/shared-recipes/${id}/comments`, { content });
+      if (input) input.value = "";
+      if (state.sharedDetailId === id) {
+        try {
+          const res = await api("GET", `/shared-recipes/${id}/comments`);
+          renderSharedComments(id, res.comments || []);
+        } catch { /* 목록은 새로고침 때 다시 불러온다 */ }
+      }
+      await loadSharedRecipes();
+      toast("댓글을 남겼어요.");
+    },
+
     "member-form": async (form) => {
       const id = form.dataset.id;
       const name = $("#mf-name").value.trim();
@@ -1482,6 +1696,57 @@
         openRecipeDetail(el.dataset.id);
         return;
 
+      case "recipes-view":
+        state.recipesView = el.dataset.view === "plaza" ? "plaza" : "mine";
+        if (state.recipesView === "plaza") state.plazaStale = true;
+        renderApp();
+        return;
+
+      case "toggle-share-recipe": {
+        const r = state.data.recipes.find((x) => x.id === el.dataset.id);
+        if (!r) return;
+        await attempt(async () => {
+          const res = await api("POST", `/recipes/${r.id}/share`, {});
+          state.plazaStale = true;
+          await refresh();
+          if (!$("#sheet-backdrop").classList.contains("hidden")) {
+            if (state.data.recipes.some((x) => x.id === r.id)) openRecipeDetail(r.id);
+            else closeSheet();
+          }
+          toast(res.shared ? `‘${r.title}’을(를) 모두의 레시피 광장에 공유했어요.` : `‘${r.title}’ 공유를 내렸어요.`);
+        });
+        return;
+      }
+
+      case "open-shared-recipe":
+        openSharedRecipeDetail(el.dataset.id);
+        return;
+
+      case "import-shared-recipe":
+        await attempt(async () => {
+          const res = await api("POST", `/shared-recipes/${el.dataset.id}/import`, {});
+          closeSheet();
+          await refresh();
+          toast(`‘${res.recipe.title}’을(를) 우리 방 레시피로 가져왔어요. 이제 자유롭게 고칠 수 있어요.`);
+        });
+        return;
+
+      case "delete-shared-comment": {
+        const recipeId = el.dataset.recipeId;
+        const commentId = el.dataset.id;
+        if (!window.confirm("이 댓글을 삭제할까요?")) return;
+        await attempt(async () => {
+          await api("DELETE", `/shared-recipes/${recipeId}/comments/${commentId}`);
+          if (state.sharedDetailId === recipeId) {
+            const res = await api("GET", `/shared-recipes/${recipeId}/comments`);
+            renderSharedComments(recipeId, res.comments || []);
+          }
+          await loadSharedRecipes();
+          toast("댓글을 삭제했어요.");
+        });
+        return;
+      }
+
       case "toggle-vote":
         await attempt(async () => {
           await api("POST", `/recipes/${el.dataset.id}/vote`, {});
@@ -1690,6 +1955,11 @@
       computeUnitCompare();
       return;
     }
+    if (el.id === "plaza-sort") {
+      state.plazaSort = el.value === "comments" ? "comments" : "latest";
+      loadSharedRecipes();
+      return;
+    }
     if (el.matches && el.matches('select[data-action="item-store"]')) {
       const storeId = el.value || null;
       await attempt(async () => {
@@ -1702,6 +1972,7 @@
   });
 
   let previewTimer = null;
+  let plazaTimer = null;
   async function loadPreview(code) {
     const box = $("#room-preview");
     if (!box) return;
@@ -1745,6 +2016,14 @@
       state.recipeQuery = el.value;
       const box = $("#recipe-list");
       if (box) box.innerHTML = recipeCardsHtml();
+      return;
+    }
+    if (el.id === "plaza-search") {
+      state.plazaQuery = el.value;
+      clearTimeout(plazaTimer);
+      plazaTimer = setTimeout(() => {
+        if (state.tab === "recipes" && state.recipesView === "plaza") loadSharedRecipes();
+      }, 300);
       return;
     }
     if (["uc-a-price", "uc-a-amount", "uc-b-price", "uc-b-amount"].includes(el.id)) {

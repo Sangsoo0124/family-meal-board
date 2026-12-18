@@ -18,6 +18,9 @@ const MAX_PRICE = 100000000; // 1억 원
 const FAIL_LIMIT = 8;
 const LOCK_MINUTES = 5;
 const MAX_BODY_BYTES = 100000;
+const MAX_COMMENT_LENGTH = 500;
+const MAX_COMMENTS_PER_RECIPE = 500;
+const MAX_SHARED_LIST = 100;
 
 const SLOT_VALUES = ["breakfast", "lunch", "dinner"];
 const STORE_TYPES = [
@@ -386,6 +389,45 @@ async function run(env, sql, ...args) {
   return await env.DB.prepare(sql).bind(...args).run();
 }
 
+// 방 간 레시피 공유 기능을 쓰기 전에 기존 DB(스키마 이전 버전)에 필요한 컬럼·테이블을 안전하게 보강한다.
+// DB 바인딩 객체별로 한 번만 확인한다.
+const shareSchemaReady = new WeakMap();
+const SHARE_RECIPE_COLUMNS = [
+  ["is_shared", "INTEGER NOT NULL DEFAULT 0"],
+  ["shared_at", "TEXT"],
+  ["forked_from_recipe_id", "TEXT"],
+  ["forked_from_room_name", "TEXT"],
+];
+function ensureShareSchema(env) {
+  const db = env.DB;
+  if (!db) return Promise.resolve();
+  if (shareSchemaReady.has(db)) return shareSchemaReady.get(db);
+  const pending = (async () => {
+    const cols = await all(env, "PRAGMA table_info(recipes)");
+    const names = new Set(cols.map((c) => c.name));
+    for (const [name, def] of SHARE_RECIPE_COLUMNS) {
+      if (!names.has(name)) await run(env, `ALTER TABLE recipes ADD COLUMN ${name} ${def}`);
+    }
+    await run(env, `CREATE TABLE IF NOT EXISTS recipe_comments (
+      id TEXT PRIMARY KEY,
+      recipe_id TEXT NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
+      room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+      room_name TEXT NOT NULL,
+      author_member_id TEXT NOT NULL,
+      author_name TEXT NOT NULL,
+      content TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    )`);
+    await run(env, "CREATE INDEX IF NOT EXISTS idx_recipes_shared ON recipes(is_shared, shared_at)");
+    await run(env, "CREATE INDEX IF NOT EXISTS idx_recipe_comments_recipe ON recipe_comments(recipe_id, created_at)");
+  })().catch((e) => {
+    shareSchemaReady.delete(db);
+    throw e;
+  });
+  shareSchemaReady.set(db, pending);
+  return pending;
+}
+
 function getCookie(request, name) {
   const header = request.headers.get("cookie") || "";
   for (const part of header.split(";")) {
@@ -528,7 +570,7 @@ function serializeMember(row, meId) {
     isMe: row.id === meId, createdAt: row.created_at,
   };
 }
-function serializeRecipe(row, roomRow, votesByRecipe, members, meId) {
+function serializeRecipe(row, roomRow, votesByRecipe, members, meId, commentsByRecipe) {
   const factor = roomRow.base_servings / row.base_servings;
   const rawIngredients = parseJsonArray(row.ingredients)
     .filter((i) => i && typeof i.name === "string")
@@ -544,6 +586,40 @@ function serializeRecipe(row, roomRow, votesByRecipe, members, meId) {
     votes: { count: votes.length, voters: votes.map((v) => v.name), votedByMe: votes.some((v) => v.memberId === meId) },
     warnings: buildWarnings({ title: row.title, ingredients: rawIngredients }, members),
     updatedAt: row.updated_at,
+    isShared: !!row.is_shared,
+    sharedAt: row.shared_at || null,
+    forkedFromRecipeId: row.forked_from_recipe_id || null,
+    forkedFromRoomName: row.forked_from_room_name || "",
+    commentCount: (commentsByRecipe && commentsByRecipe.get(row.id)) || 0,
+  };
+}
+function serializeSharedRecipe(row, roomRow, commentCount, myRoomId) {
+  const factor = roomRow ? roomRow.base_servings / row.base_servings : 1;
+  const ingredients = parseJsonArray(row.ingredients)
+    .filter((i) => i && typeof i.name === "string")
+    .map((i) => ({
+      name: i.name, qty: Number(i.qty), unit: typeof i.unit === "string" ? i.unit : "",
+      scaledQty: roundNice(Number(i.qty) * factor),
+    }));
+  return {
+    id: row.id, title: row.title, description: row.description || "",
+    baseServings: row.base_servings, ingredients, steps: row.steps || "",
+    roomName: row.room_name || "",
+    isMine: row.room_id === myRoomId,
+    sharedAt: row.shared_at || null,
+    createdAt: row.created_at, updatedAt: row.updated_at,
+    forkedFromRoomName: row.forked_from_room_name || "",
+    commentCount: commentCount || 0,
+    factor: Math.round(factor * 1000) / 1000,
+    myBaseServings: roomRow ? roomRow.base_servings : null,
+  };
+}
+function serializeComment(row, auth) {
+  return {
+    id: row.id, recipeId: row.recipe_id,
+    roomName: row.room_name, authorName: row.author_name,
+    content: row.content, createdAt: row.created_at,
+    isMine: row.room_id === auth.roomId && row.author_member_id === auth.memberId,
   };
 }
 function serializeStore(row) {
@@ -593,7 +669,9 @@ async function recipeToPayload(env, row, roomRow, members, meId) {
   const voteRows = await all(env, `SELECT v.member_id, m.name FROM menu_votes v JOIN members m ON m.id = v.member_id
     WHERE v.recipe_id = ? ORDER BY v.created_at ASC, v.rowid ASC`, row.id);
   const map = new Map([[row.id, voteRows.map((v) => ({ memberId: v.member_id, name: v.name }))]]);
-  return serializeRecipe(row, roomRow, map, members, meId);
+  const cc = await first(env, "SELECT COUNT(*) AS c FROM recipe_comments WHERE recipe_id = ?", row.id);
+  const commentsMap = new Map([[row.id, cc ? cc.c : 0]]);
+  return serializeRecipe(row, roomRow, map, members, meId, commentsMap);
 }
 
 function buildStorePayload(body) {
@@ -811,7 +889,10 @@ async function handleState(env, auth, url) {
     if (!votesByRecipe.has(v.recipe_id)) votesByRecipe.set(v.recipe_id, []);
     votesByRecipe.get(v.recipe_id).push({ memberId: v.member_id, name: v.name });
   }
-  const recipes = recipeRows.map((row) => serializeRecipe(row, roomRow, votesByRecipe, members, auth.memberId));
+  const commentRows = await all(env, `SELECT c.recipe_id, COUNT(*) AS c FROM recipe_comments c
+    JOIN recipes r ON r.id = c.recipe_id WHERE r.room_id = ? GROUP BY c.recipe_id`, auth.roomId);
+  const commentsByRecipe = new Map(commentRows.map((c) => [c.recipe_id, c.c]));
+  const recipes = recipeRows.map((row) => serializeRecipe(row, roomRow, votesByRecipe, members, auth.memberId, commentsByRecipe));
   const planRows = await all(env, `SELECT * FROM meal_plans WHERE room_id = ? AND week_start = ?
     ORDER BY day_of_week ASC, CASE slot WHEN 'breakfast' THEN 0 WHEN 'lunch' THEN 1 ELSE 2 END, created_at ASC`,
     auth.roomId, weekStart);
@@ -922,7 +1003,10 @@ async function handleListRecipes(env, auth) {
     if (!votesByRecipe.has(v.recipe_id)) votesByRecipe.set(v.recipe_id, []);
     votesByRecipe.get(v.recipe_id).push({ memberId: v.member_id, name: v.name });
   }
-  return json({ recipes: recipeRows.map((row) => serializeRecipe(row, room, votesByRecipe, members, auth.memberId)) });
+  const commentRows = await all(env, `SELECT c.recipe_id, COUNT(*) AS c FROM recipe_comments c
+    JOIN recipes r ON r.id = c.recipe_id WHERE r.room_id = ? GROUP BY c.recipe_id`, auth.roomId);
+  const commentsByRecipe = new Map(commentRows.map((c) => [c.recipe_id, c.c]));
+  return json({ recipes: recipeRows.map((row) => serializeRecipe(row, room, votesByRecipe, members, auth.memberId, commentsByRecipe)) });
 }
 
 async function handleCreateRecipe(request, env, auth) {
@@ -985,8 +1069,134 @@ async function handleDeleteRecipe(env, auth, recipeId) {
   const voteCnt = await first(env, "SELECT COUNT(*) AS c FROM menu_votes WHERE room_id = ? AND recipe_id = ?", auth.roomId, recipeId);
   await run(env, "DELETE FROM menu_votes WHERE room_id = ? AND recipe_id = ?", auth.roomId, recipeId);
   await run(env, "DELETE FROM meal_plans WHERE room_id = ? AND recipe_id = ?", auth.roomId, recipeId);
+  await run(env, "DELETE FROM recipe_comments WHERE recipe_id = ?", recipeId);
   await run(env, "DELETE FROM recipes WHERE id = ? AND room_id = ?", recipeId, auth.roomId);
   return json({ ok: true, removedPlans: planCnt ? planCnt.c : 0, removedVotes: voteCnt ? voteCnt.c : 0 });
+}
+
+// ---------- 레시피 공유(광장)와 댓글 ----------
+
+async function handleToggleShareRecipe(request, env, auth, recipeId) {
+  const body = await readJson(request);
+  const room = await requireRoomRow(env, auth);
+  const row = await first(env, "SELECT * FROM recipes WHERE id = ? AND room_id = ?", recipeId, auth.roomId);
+  if (!row) fail(404, "레시피를 찾을 수 없어요.");
+  const next = typeof body.shared === "boolean" ? body.shared : !row.is_shared;
+  const sharedAt = next ? (row.is_shared && row.shared_at ? row.shared_at : nowIso()) : null;
+  await run(env, "UPDATE recipes SET is_shared = ?, shared_at = ? WHERE id = ? AND room_id = ?",
+    next ? 1 : 0, sharedAt, recipeId, auth.roomId);
+  const updated = await first(env, "SELECT * FROM recipes WHERE id = ?", recipeId);
+  const members = await getRoomMembers(env, auth);
+  const recipe = await recipeToPayload(env, updated, room, members, auth.memberId);
+  return json({ recipe, shared: next, sharedAt });
+}
+
+async function handleListSharedRecipes(env, auth, url) {
+  const room = await requireRoomRow(env, auth);
+  const qRaw = normalizeDisplayText((url.searchParams.get("q") || "").slice(0, 60));
+  const q = normKey(qRaw);
+  const sort = url.searchParams.get("sort") === "comments" ? "comments" : "latest";
+  const rows = await all(env, `SELECT r.*, rm.name AS room_name,
+      (SELECT COUNT(*) FROM recipe_comments c WHERE c.recipe_id = r.id) AS comment_count
+    FROM recipes r JOIN rooms rm ON rm.id = r.room_id
+    WHERE r.is_shared = 1
+    ORDER BY COALESCE(r.shared_at, r.created_at) DESC, r.rowid DESC LIMIT 500`);
+  let list = rows.map((row) => serializeSharedRecipe(row, room, row.comment_count, auth.roomId));
+  if (q) {
+    list = list.filter((r) =>
+      normKey(r.title).includes(q) ||
+      normKey(r.description).includes(q) ||
+      normKey(r.roomName).includes(q) ||
+      r.ingredients.some((i) => normKey(i.name).includes(q)));
+  }
+  if (sort === "comments") {
+    list.sort((a, b) => (b.commentCount - a.commentCount) ||
+      String(b.sharedAt || "").localeCompare(String(a.sharedAt || "")));
+  }
+  return json({ recipes: list.slice(0, MAX_SHARED_LIST), total: list.length, query: qRaw, sort });
+}
+
+async function handleImportSharedRecipe(env, auth, sourceId) {
+  const src = await first(env, `SELECT r.*, rm.name AS room_name FROM recipes r
+    JOIN rooms rm ON rm.id = r.room_id WHERE r.id = ? AND r.is_shared = 1`, sourceId);
+  if (!src) fail(404, "공유된 레시피를 찾을 수 없어요.");
+  if (src.room_id === auth.roomId) fail(400, "이미 우리 방 레시피예요.");
+  const room = await requireRoomRow(env, auth);
+  const cnt = await first(env, "SELECT COUNT(*) AS c FROM recipes WHERE room_id = ?", auth.roomId);
+  if (cnt && cnt.c >= MAX_RECIPES_PER_ROOM) fail(409, "레시피가 너무 많아요. 쓰지 않는 메뉴를 정리해 주세요.");
+
+  const titleTaken = async (t) => !!(await first(env,
+    "SELECT id FROM recipes WHERE room_id = ? AND lower(replace(title, ' ', '')) = ?", auth.roomId, normKey(t)));
+  let title = src.title;
+  if (await titleTaken(title)) {
+    const suffix = ` (${src.room_name})`;
+    candidate: {
+      const c1 = title.slice(0, Math.max(1, 50 - suffix.length)) + suffix;
+      if (!(await titleTaken(c1))) { title = c1; break candidate; }
+      for (let n = 2; n < 100; n++) {
+        const s2 = ` (${n})`;
+        const c2 = title.slice(0, Math.max(1, 50 - s2.length)) + s2;
+        if (!(await titleTaken(c2))) { title = c2; break candidate; }
+      }
+      title = c1;
+    }
+  }
+
+  const id = newId();
+  const now = nowIso();
+  await run(env, `INSERT INTO recipes (id, room_id, title, description, base_servings, ingredients, steps, is_seed,
+      created_by, created_at, updated_at, is_shared, shared_at, forked_from_recipe_id, forked_from_room_name)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 0, NULL, ?, ?)`,
+    id, auth.roomId, title, src.description || "", src.base_servings, src.ingredients, src.steps || "",
+    auth.memberId, now, now, src.id, src.room_name);
+  const row = await first(env, "SELECT * FROM recipes WHERE id = ?", id);
+  const members = await getRoomMembers(env, auth);
+  const recipe = await recipeToPayload(env, row, room, members, auth.memberId);
+  return json({ recipe, sourceRoomName: src.room_name }, 201);
+}
+
+async function requireSharedRecipe(env, recipeId) {
+  const row = await first(env, "SELECT id FROM recipes WHERE id = ? AND is_shared = 1", recipeId);
+  if (!row) fail(404, "공유된 레시피를 찾을 수 없어요.");
+  return row;
+}
+
+async function handleListSharedComments(env, auth, recipeId) {
+  await requireSharedRecipe(env, recipeId);
+  const rows = await all(env, "SELECT * FROM recipe_comments WHERE recipe_id = ? ORDER BY created_at ASC, rowid ASC", recipeId);
+  const comments = rows.map((c) => serializeComment(c, auth));
+  return json({ recipeId, count: comments.length, comments });
+}
+
+async function handleCreateSharedComment(request, env, auth, recipeId) {
+  const body = await readJson(request);
+  if (typeof body.content !== "string") fail(400, "댓글 내용을 입력해 주세요.");
+  const content = normalizeDisplayText(body.content);
+  if (!content) fail(400, "댓글 내용을 입력해 주세요.");
+  if (charLen(content) > MAX_COMMENT_LENGTH) fail(400, `댓글은 ${MAX_COMMENT_LENGTH}자 이내로 입력해 주세요.`);
+  await requireSharedRecipe(env, recipeId);
+  const cnt = await first(env, "SELECT COUNT(*) AS c FROM recipe_comments WHERE recipe_id = ?", recipeId);
+  if (cnt && cnt.c >= MAX_COMMENTS_PER_RECIPE) fail(409, "댓글이 너무 많아요. 새 댓글을 더 달 수 없어요.");
+  const room = await first(env, "SELECT name FROM rooms WHERE id = ?", auth.roomId);
+  if (!room) fail(401, "다시 들어가 주세요.");
+  const id = newId();
+  const now = nowIso();
+  await run(env, `INSERT INTO recipe_comments (id, recipe_id, room_id, room_name, author_member_id, author_name, content, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    id, recipeId, auth.roomId, room.name, auth.memberId, auth.memberName, content, now);
+  const row = await first(env, "SELECT * FROM recipe_comments WHERE id = ?", id);
+  return json({ comment: serializeComment(row, auth) }, 201);
+}
+
+async function handleDeleteSharedComment(env, auth, recipeId, commentId) {
+  await requireSharedRecipe(env, recipeId);
+  const row = await first(env, "SELECT * FROM recipe_comments WHERE id = ? AND recipe_id = ?", commentId, recipeId);
+  if (!row) fail(404, "댓글을 찾을 수 없어요.");
+  if (row.room_id !== auth.roomId || row.author_member_id !== auth.memberId) {
+    fail(403, "내가 쓴 댓글만 삭제할 수 있어요.");
+  }
+  await run(env, "DELETE FROM recipe_comments WHERE id = ? AND recipe_id = ?", commentId, recipeId);
+  return json({ ok: true, id: commentId });
 }
 
 // ---------- 메뉴 투표 ----------
@@ -1441,6 +1651,7 @@ export async function handleApi(request, env) {
 
     const auth = await getAuth(request, env);
     if (!auth) return err(401, "다시 들어가 주세요.");
+    await ensureShareSchema(env);
 
     if (path === "state" && method === "GET") return await handleState(env, auth, url);
     if (path === "room" && method === "PATCH") return await handlePatchRoom(request, env, auth);
@@ -1460,6 +1671,23 @@ export async function handleApi(request, env) {
     }
     if ((m = path.match(/^recipes\/([0-9a-f]{32})\/vote$/)) && method === "POST") {
       return await handleVote(request, env, auth, m[1]);
+    }
+    if ((m = path.match(/^recipes\/([0-9a-f]{32})\/share$/)) && method === "POST") {
+      return await handleToggleShareRecipe(request, env, auth, m[1]);
+    }
+
+    if (path === "shared-recipes" && method === "GET") return await handleListSharedRecipes(env, auth, url);
+    if ((m = path.match(/^shared-recipes\/([0-9a-f]{32})\/import$/)) && method === "POST") {
+      return await handleImportSharedRecipe(env, auth, m[1]);
+    }
+    if ((m = path.match(/^shared-recipes\/([0-9a-f]{32})\/comments$/)) && method === "GET") {
+      return await handleListSharedComments(env, auth, m[1]);
+    }
+    if ((m = path.match(/^shared-recipes\/([0-9a-f]{32})\/comments$/)) && method === "POST") {
+      return await handleCreateSharedComment(request, env, auth, m[1]);
+    }
+    if ((m = path.match(/^shared-recipes\/([0-9a-f]{32})\/comments\/([0-9a-f]{32})$/)) && method === "DELETE") {
+      return await handleDeleteSharedComment(env, auth, m[1], m[2]);
     }
 
     if (path === "meal-plans" && method === "POST") return await handleAddMealPlan(request, env, auth);

@@ -48,7 +48,23 @@ CREATE TABLE IF NOT EXISTS recipes (
   is_seed INTEGER NOT NULL DEFAULT 0,
   created_by TEXT,
   created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  is_shared INTEGER NOT NULL DEFAULT 0,      -- 1이면 '모두의 레시피' 광장에 공유 중
+  shared_at TEXT,                            -- 광장에 공유한 시각 (공유 내리면 NULL)
+  forked_from_recipe_id TEXT,                -- 다른 방 레시피를 가져온 경우 원본 레시피 id
+  forked_from_room_name TEXT                 -- 가져온 원본 방 이름 (출처 표시용)
+);
+
+-- 공유 레시피에 남기는 댓글. 방 간 소통용이며, 작성한 방·구성원만 삭제할 수 있다.
+CREATE TABLE IF NOT EXISTS recipe_comments (
+  id TEXT PRIMARY KEY,
+  recipe_id TEXT NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
+  room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+  room_name TEXT NOT NULL,
+  author_member_id TEXT NOT NULL,
+  author_name TEXT NOT NULL,
+  content TEXT NOT NULL,
+  created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS menu_votes (
@@ -133,3 +149,5 @@ CREATE INDEX IF NOT EXISTS idx_stores_room ON stores(room_id);
 CREATE INDEX IF NOT EXISTS idx_shopping_room_week ON shopping_items(room_id, week_start);
 CREATE INDEX IF NOT EXISTS idx_shopping_store ON shopping_items(store_id);
 CREATE INDEX IF NOT EXISTS idx_price_history_lookup ON price_history(room_id, item_name_norm, recorded_at);
+CREATE INDEX IF NOT EXISTS idx_recipes_shared ON recipes(is_shared, shared_at);
+CREATE INDEX IF NOT EXISTS idx_recipe_comments_recipe ON recipe_comments(recipe_id, created_at);
