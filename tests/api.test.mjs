@@ -1914,3 +1914,72 @@ test("식단 탭 화면 구조: 투표가 위, 같이 먹는 한 끼가 아래",
   assert.ok(!appJs.includes('id="quick-slot"'), "끼니 선택 드롭다운 제거");
   assert.ok(!appJs.includes('"breakfast"') && !appJs.includes('"lunch"') && !appJs.includes('"dinner"'), "프론트에 아침·점심·저녁 끼니 없음");
 });
+
+test("모두의 레시피 현황 한 줄과 운영 현황: 개수만, 키 확인, 개인정보 없음", async (t) => {
+  const env = await newEnv(t, { ADMIN_KEY: "test-admin-key-123" });
+  const a = await createRoom(env, { roomName: "비밀방이름", name: "비밀구성원" });
+  const b = await createRoom(env, { roomName: "다른방", name: "이웃" });
+  // 구성원 한 명 더 입장, 레시피 하나 공유
+  const join = await call(env, "POST", "/api/join", {
+    body: { code: a.data.room.code, name: "가족", pin: "5678" },
+  });
+  assert.equal(join.status, 200);
+  const stateA = await getState(env, a.cookie);
+  const recipe = stateA.recipes[0];
+  const share = await call(env, "POST", `/api/recipes/${recipe.id}/share`, {
+    cookie: a.cookie, body: { shared: true },
+  });
+  assert.equal(share.status, 200);
+
+  // 공개 현황: 광장 응답에 개수만 담긴다
+  const plaza = await call(env, "GET", "/api/shared-recipes", { cookie: b.cookie });
+  assert.equal(plaza.status, 200);
+  assert.deepEqual(plaza.data.stats, { rooms: 2, members: 3, sharedRecipes: 1 });
+
+  // 운영 현황: 틀린 키·빈 키는 거부
+  for (const body of [{ key: "wrong" }, { key: "" }, {}]) {
+    const res = await call(env, "POST", "/api/admin/stats", { body });
+    assert.equal(res.status, 401, JSON.stringify(body));
+  }
+  // 맞는 키: 전체 수치와 최근 7일 추이, 개인정보 없음
+  const ok = await call(env, "POST", "/api/admin/stats", { body: { key: "test-admin-key-123" } });
+  assert.equal(ok.status, 200, JSON.stringify(ok.data));
+  assert.equal(ok.data.rooms, 2);
+  assert.equal(ok.data.members, 3);
+  assert.equal(ok.data.sharedRecipes, 1);
+  assert.equal(ok.data.recipes, 18);
+  assert.equal(ok.data.comments, 0);
+  assert.equal(ok.data.activeRooms, 2);
+  assert.equal(ok.data.newRoomsByDay.length, 7);
+  assert.equal(ok.data.newRoomsByDay.reduce((sum, r) => sum + r.count, 0), 2);
+  const serialized = JSON.stringify(ok.data);
+  for (const secret of ["비밀방이름", "비밀구성원", a.data.room.code, "test-admin-key-123"]) {
+    assert.ok(!serialized.includes(secret), `운영 현황 응답에 ${secret} 포함 금지`);
+  }
+
+  // ADMIN_KEY가 없으면 기능 자체가 닫힌다
+  const envNoKey = await newEnv(t);
+  const closed = await call(envNoKey, "POST", "/api/admin/stats", { body: { key: "test-admin-key-123" } });
+  assert.equal(closed.status, 404);
+
+  // 틀린 키 반복 시도는 속도 제한에 걸린다 (한도 20회/10분)
+  let limited = null;
+  for (let i = 0; i < 25 && !limited; i++) {
+    const res = await call(env, "POST", "/api/admin/stats", {
+      body: { key: "wrong" }, headers: { "cf-connecting-ip": "203.0.113.9" },
+    });
+    if (res.status === 429) limited = res;
+  }
+  assert.ok(limited, "운영자 키 반복 시도는 429로 제한된다");
+
+  // 화면 정적 검증: 현황 한 줄, 운영 화면, 일반 화면에 운영 링크 없음
+  const appJs = fs.readFileSync(path.join(__dirname, "../public/app.js"), "utf8");
+  const adminHtml = fs.readFileSync(path.join(__dirname, "../public/admin.html"), "utf8");
+  const adminJs = fs.readFileSync(path.join(__dirname, "../public/admin.js"), "utf8");
+  const indexHtml = fs.readFileSync(path.join(__dirname, "../public/index.html"), "utf8");
+  assert.ok(appJs.includes('id="plaza-stats"') && appJs.includes("전체 방 ${Number(s.rooms)"), "모두의 레시피 현황 한 줄");
+  assert.ok(adminHtml.includes('id="admin-key"') && adminHtml.includes('src="/admin.js"'), "운영 현황 화면과 스크립트");
+  assert.ok(!/<script(?![^>]*\bsrc=)/i.test(adminHtml), "admin.html 인라인 스크립트 금지");
+  assert.ok(adminJs.includes('"/api/admin/stats"'), "운영 현황 API 호출");
+  assert.ok(!appJs.includes("admin.html") && !indexHtml.includes("admin.html"), "일반 화면에 운영 현황 링크 노출 금지");
+});

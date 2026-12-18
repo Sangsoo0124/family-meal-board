@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="theme-color" content="#2f6b4f">
+<title>우리집 식탁 운영 현황</title>
+<link rel="icon" href="/icon.svg">
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<main class="admin-wrap">
+  <h1>우리집 식탁 운영 현황</h1>
+  <p class="admin-sub">운영자만 볼 수 있는 화면이에요. 방 이름이나 구성원 이름 없이 개수만 보여 드려요.</p>
+
+  <form id="admin-form" class="card admin-form" novalidate>
+    <label for="admin-key">운영자 키</label>
+    <input id="admin-key" type="password" autocomplete="current-password" placeholder="운영자 키를 입력하세요">
+    <button id="admin-submit" type="submit">현황 보기</button>
+    <p id="admin-error" class="admin-error hidden" role="alert"></p>
+  </form>
+
+  <section id="admin-result" class="hidden" aria-live="polite">
+    <div class="admin-grid">
+      <div class="admin-stat"><span class="num" id="stat-rooms">-</span><span class="label">전체 방</span></div>
+      <div class="admin-stat"><span class="num" id="stat-members">-</span><span class="label">전체 구성원</span></div>
+      <div class="admin-stat"><span class="num" id="stat-shared">-</span><span class="label">공유 레시피</span></div>
+      <div class="admin-stat"><span class="num" id="stat-recipes">-</span><span class="label">전체 레시피</span></div>
+      <div class="admin-stat"><span class="num" id="stat-comments">-</span><span class="label">댓글</span></div>
+      <div class="admin-stat"><span class="num" id="stat-active">-</span><span class="label">최근 7일 활동 방</span></div>
+    </div>
+    <div class="card">
+      <h2 class="card-title">최근 7일 새 방</h2>
+      <ul id="admin-days" class="admin-days"></ul>
+    </div>
+    <p id="admin-updated" class="admin-updated"></p>
+    <button id="admin-refresh" class="admin-refresh" type="button">새로고침</button>
+  </section>
+</main>
+<script src="/admin.js" defer></script>
+</body>
+</html>

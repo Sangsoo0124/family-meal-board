@@ -32,6 +32,8 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin) return;
   // 방 데이터는 항상 네트워크에서만 가져오고 저장하지 않습니다.
   if (url.pathname.startsWith("/api/")) return;
+  // 운영 현황 화면은 껍데기 저장본과 섞이지 않게 항상 네트워크에서 받습니다.
+  if (url.pathname === "/admin.html" || url.pathname === "/admin.js") return;
 
   const isShell = SHELL_FILES.includes(url.pathname);
   if (request.mode === "navigate") {

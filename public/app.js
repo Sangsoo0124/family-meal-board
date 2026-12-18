@@ -97,6 +97,7 @@
     plazaLoading: false,
     plazaSeq: 0,
     plazaError: "",
+    plazaStats: null,     // 전체 방·구성원·공유 레시피 수 (개수만)
     sharedDetailId: null,
     shopView: "list",    // list | store
     nearby: null,
@@ -347,6 +348,7 @@
     state.nearby = null;
     state.plaza = null;
     state.plazaStale = true;
+    state.plazaStats = null;
     state.recipesView = "mine";
     state.recipeCategory = "전체";
     state.plazaCategory = "전체";
@@ -523,6 +525,7 @@
       return `<h2 class="section-title">레시피·인분 환산</h2>
         <p class="section-sub">다른 방이 광장에 공유한 레시피를 우리 집 기준 <strong>${d.room.baseServings}인분</strong>으로 환산해 보고, 마음에 들면 우리 방으로 가져올 수 있어요.</p>
         ${seg}
+        <p id="plaza-stats" class="plaza-stats" aria-live="polite">${plazaStatsText()}</p>
         <div class="recipe-toolbar">
           <input id="plaza-search" type="search" maxlength="60" placeholder="메뉴·재료 검색" value="${esc(state.plazaQuery)}" aria-label="공유 레시피 검색">
           <select id="plaza-sort" class="plaza-sort" aria-label="공유 레시피 정렬">
@@ -546,6 +549,12 @@
       <p class="hint center">총 ${d.recipes.length}개 메뉴 · 기준 인분은 가족·설정 탭에서 바꿀 수 있어요.</p>`;
   }
 
+  function plazaStatsText() {
+    const s = state.plazaStats;
+    if (!s) return "전체 현황을 불러오는 중…";
+    return `전체 방 ${Number(s.rooms) || 0}개 · 구성원 ${Number(s.members) || 0}명 · 공유 레시피 ${Number(s.sharedRecipes) || 0}개`;
+  }
+
   async function loadSharedRecipes() {
     const seq = ++state.plazaSeq;
     state.plazaLoading = true;
@@ -561,6 +570,7 @@
       if (seq !== state.plazaSeq) return;
       state.plaza = res.recipes || [];
       state.plazaTotal = res.total ?? state.plaza.length;
+      if (res.stats) state.plazaStats = res.stats;
       state.plazaError = "";
     } catch (e) {
       if (seq !== state.plazaSeq) return;
@@ -570,6 +580,8 @@
     } finally {
       if (seq === state.plazaSeq) {
         state.plazaLoading = false;
+        const statsBox = $("#plaza-stats");
+        if (statsBox) statsBox.textContent = plazaStatsText();
         const box = $("#plaza-list");
         if (box) { box.innerHTML = plazaCardsHtml(); hydrateLazyPhotos(box); }
       }

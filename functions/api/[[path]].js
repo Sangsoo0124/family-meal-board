@@ -16,6 +16,7 @@ const RATE_LIMITS = {
   roomPreview: { limit: 30, windowSeconds: 600, label: "방 코드 확인" },
   join: { limit: 30, windowSeconds: 600, label: "방 들어가기" },
   comment: { limit: 20, windowSeconds: 3600, label: "댓글 작성" },
+  adminStats: { limit: 20, windowSeconds: 600, label: "운영 현황 확인" },
 };
 const MAX_MEMBERS_PER_ROOM = 30;
 const MAX_RECIPES_PER_ROOM = 200;
@@ -1464,6 +1465,59 @@ async function handleToggleShareRecipe(request, env, auth, recipeId) {
   return json({ recipe, shared: next, sharedAt });
 }
 
+// 전체 현황 개수만 센다. 방 이름·코드·구성원 이름 같은 개인정보는 담지 않는다.
+async function countRows(env, sql, ...args) {
+  const row = await first(env, sql, ...args);
+  return row ? Number(row.c) || 0 : 0;
+}
+async function publicStats(env) {
+  const [rooms, members, sharedRecipes] = await Promise.all([
+    countRows(env, "SELECT COUNT(*) AS c FROM rooms"),
+    countRows(env, "SELECT COUNT(*) AS c FROM members"),
+    countRows(env, "SELECT COUNT(*) AS c FROM recipes WHERE is_shared = 1"),
+  ]);
+  return { rooms, members, sharedRecipes };
+}
+
+// 운영자 전용 현황. ADMIN_KEY 비밀값이 없으면 기능 자체를 닫고(404),
+// 키는 본문으로만 받아 해시끼리 시간차 없이 비교한다.
+async function handleAdminStats(request, env) {
+  const adminKey = env && typeof env.ADMIN_KEY === "string" ? env.ADMIN_KEY.trim() : "";
+  if (!adminKey) return err(404, "요청을 찾을 수 없습니다.");
+  await checkIpRateLimit(env, request, "adminStats");
+  const body = await readJson(request);
+  const given = typeof body.key === "string" ? body.key : "";
+  const [givenHash, adminHash] = await Promise.all([sha256Hex(given), sha256Hex(adminKey)]);
+  if (!given || !timingSafeEqual(givenHash, adminHash)) {
+    return err(401, "운영자 키가 맞지 않아요.");
+  }
+  await ensureShareSchema(env);
+  const today = kstToday();
+  const sinceDate = addDays(today, -6);
+  const activeSince = new Date(Date.now() - 7 * 86400000).toISOString();
+  const [stats, recipes, comments, activeRooms, dailyRows] = await Promise.all([
+    publicStats(env),
+    countRows(env, "SELECT COUNT(*) AS c FROM recipes"),
+    countRows(env, "SELECT COUNT(*) AS c FROM recipe_comments"),
+    countRows(env, "SELECT COUNT(*) AS c FROM rooms WHERE COALESCE(last_active_at, created_at) >= ?", activeSince),
+    all(env, `SELECT date(created_at, '+9 hours') AS day, COUNT(*) AS c FROM rooms
+      WHERE date(created_at, '+9 hours') >= ? GROUP BY day`, sinceDate),
+  ]);
+  const byDay = new Map(dailyRows.map((r) => [r.day, Number(r.c) || 0]));
+  const newRoomsByDay = Array.from({ length: 7 }, (_, i) => {
+    const date = addDays(sinceDate, i);
+    return { date, count: byDay.get(date) || 0 };
+  });
+  return json({
+    ...stats,
+    recipes,
+    comments,
+    activeRooms,
+    newRoomsByDay,
+    generatedAt: nowIso(),
+  });
+}
+
 async function handleListSharedRecipes(env, auth, url) {
   const room = await requireRoomRow(env, auth);
   const qRaw = normalizeDisplayText((url.searchParams.get("q") || "").slice(0, 60));
@@ -1498,7 +1552,8 @@ async function handleListSharedRecipes(env, auth, url) {
     list.sort((a, b) => (b.commentCount - a.commentCount) ||
       String(b.sharedAt || "").localeCompare(String(a.sharedAt || "")));
   }
-  return json({ recipes: list.slice(0, MAX_SHARED_LIST), total: list.length, query: qRaw, sort, category: category || "" });
+  const stats = await publicStats(env);
+  return json({ recipes: list.slice(0, MAX_SHARED_LIST), total: list.length, query: qRaw, sort, category: category || "", stats });
 }
 
 async function handleImportSharedRecipe(env, auth, sourceId) {
@@ -2138,6 +2193,7 @@ export async function handleApi(request, env, ctx) {
     if (path === "rooms" && method === "POST") return await handleCreateRoom(request, env, ctx);
     if (path === "join" && method === "POST") return await handleJoin(request, env);
     if (path === "logout" && method === "POST") return await handleLogout(request, env);
+    if (path === "admin/stats" && method === "POST") return await handleAdminStats(request, env);
 
     const auth = await getAuth(request, env);
     if (!auth) return err(401, "다시 들어가 주세요.");
