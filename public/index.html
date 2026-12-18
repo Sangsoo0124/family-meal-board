@@ -56,7 +56,7 @@
           placeholder="예: ABC234" required>
         <div id="room-preview" class="room-preview hidden" aria-live="polite"></div>
         <label for="join-name">내 이름</label>
-        <input id="join-name" autocomplete="name" maxlength="20" placeholder="예: 상수, 미영" required>
+        <input id="join-name" name="nickname" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="next" maxlength="20" placeholder="예: 상수, 미영" required>
         <div id="join-pass-wrap" class="hidden">
           <label for="join-password">방 비밀번호</label>
           <input id="join-password" type="password" autocomplete="current-password" maxlength="30" placeholder="방 비밀번호">
@@ -65,7 +65,7 @@
         <input id="join-pin" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="off" placeholder="예: 1234" required>
         <p class="hint">처음 들어갈 때 정하고, 다음에 들어갈 때도 같은 번호를 입력해 주세요. 잊어버리면 방장에게 초기화를 요청해 주세요.</p>
         <label for="join-avoid">못 먹는 재료·알레르기 (선택)</label>
-        <input id="join-avoid" maxlength="200" placeholder="예: 땅콩, 새우, 오이">
+        <input id="join-avoid" autocomplete="off" maxlength="200" placeholder="예: 땅콩, 새우, 오이">
         <p class="hint">처음 들어가는 이름이면 새 구성원으로 등록되고, 이미 있는 이름이면 그 구성원으로 들어갑니다.
         못 먹는 재료가 든 메뉴에는 ⚠ 주의 표시가 붙어요.</p>
         <p class="hint allergy-note">알레르기 주의 표시는 보조용이에요. 심각한 알레르기가 있으면 재료와 조리 과정을 직접 확인해 주세요.</p>
@@ -74,10 +74,10 @@
 
       <form id="create-form" novalidate>
         <label for="create-room-name">방 이름</label>
-        <input id="create-room-name" maxlength="40" placeholder="예: 우리집 식탁" required>
+        <input id="create-room-name" autocomplete="off" maxlength="40" placeholder="예: 우리집 식탁" required>
 
         <label for="create-region">우리 동네 (선택)</label>
-        <input id="create-region" maxlength="40" placeholder="예: 양평군 서종면">
+        <input id="create-region" autocomplete="off" maxlength="40" placeholder="예: 양평군 서종면">
         <p class="hint">동네를 적어 두면 주변 마트·전통시장을 찾아보고 지도로 바로 연결해 드려요.</p>
 
         <label for="create-servings">기준 인분 <span class="label-sub">— 우리 집이 한 끼에 먹는 총인분</span></label>
@@ -96,12 +96,12 @@
 
         <h3 class="form-subtitle">만드는 사람</h3>
         <label for="create-name">내 이름</label>
-        <input id="create-name" autocomplete="name" maxlength="20" placeholder="예: 상수" required>
+        <input id="create-name" name="nickname" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="next" maxlength="20" placeholder="예: 상수" required>
         <label for="create-pin">내 개인 비밀번호 (숫자 4자리)</label>
-        <input id="create-pin" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="new-password" placeholder="예: 1234" required>
+        <input id="create-pin" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="off" placeholder="예: 1234" required>
         <p class="hint">다음에 들어갈 때도 같은 번호를 입력해 주세요. 잊어버리면 방장에게 초기화를 요청해 주세요.</p>
         <label for="create-avoid">못 먹는 재료·알레르기 (선택)</label>
-        <input id="create-avoid" maxlength="200" placeholder="예: 땅콩, 새우">
+        <input id="create-avoid" autocomplete="off" maxlength="200" placeholder="예: 땅콩, 새우">
         <p class="hint allergy-note">알레르기 주의 표시는 보조용이에요. 심각한 알레르기가 있으면 재료와 조리 과정을 직접 확인해 주세요.</p>
 
         <label for="create-password">방 비밀번호 (선택)</label>

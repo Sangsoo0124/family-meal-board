@@ -1466,9 +1466,9 @@
         <h4 class="sheet-sub">내 개인 비밀번호 바꾸기</h4>
         <form id="member-pin-form" data-id="${m.id}" novalidate>
           <label for="mf-current-pin">지금 개인 비밀번호 (숫자 4자리)</label>
-          <input id="mf-current-pin" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="current-password" required>
+          <input id="mf-current-pin" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="off" required>
           <label for="mf-new-pin">새 개인 비밀번호 (숫자 4자리)</label>
-          <input id="mf-new-pin" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="new-password" required>
+          <input id="mf-new-pin" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="off" required>
           <p class="hint">잊어버리면 방장에게 초기화를 요청해 주세요.</p>
           <button type="submit" class="secondary-btn">개인 비밀번호 변경</button>
         </form>

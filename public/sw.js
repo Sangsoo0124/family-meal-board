@@ -1,5 +1,5 @@
 // 홈 화면 설치용 서비스 워커 — 정적 껍데기만 저장하고, 방 데이터(/api/)는 절대 저장하지 않습니다.
-const CACHE_NAME = "family-meal-board-shell-v1";
+const CACHE_NAME = "family-meal-board-shell-v2";
 const SHELL_FILES = [
   "/",
   "/index.html",

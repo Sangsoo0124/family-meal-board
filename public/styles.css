@@ -74,6 +74,7 @@ label { display: block; font-size: 0.84375rem; font-weight: 700; color: var(--ac
 .hint-inline { font-weight: 500; color: var(--muted); font-size: 0.75rem; }
 input, textarea, select {
   display: block; width: 100%; margin-top: 5px; padding: 11px 12px; font-size: 1rem;
+  touch-action: manipulation; -webkit-tap-highlight-color: transparent;
   border: 1px solid var(--border); border-radius: 12px; background: #fffdf8; color: var(--ink);
   font-family: inherit;
 }

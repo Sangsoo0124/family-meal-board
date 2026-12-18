@@ -1983,3 +1983,23 @@ test("모두의 레시피 현황 한 줄과 운영 현황: 개수만, 키 확인
   assert.ok(adminJs.includes('"/api/admin/stats"'), "운영 현황 API 호출");
   assert.ok(!appJs.includes("admin.html") && !indexHtml.includes("admin.html"), "일반 화면에 운영 현황 링크 노출 금지");
 });
+
+test("입장 화면 입력칸 첫 터치 회귀 방지: 이름·개인 비밀번호 자동완성 끄기", async () => {
+  const html = fs.readFileSync(path.join(__dirname, "../public/index.html"), "utf8");
+  const appJs = fs.readFileSync(path.join(__dirname, "../public/app.js"), "utf8");
+  const css = fs.readFileSync(path.join(__dirname, "../public/styles.css"), "utf8");
+  // 안드로이드 크롬 자동완성/비밀번호 관리자가 첫 터치를 가로채지 않게
+  // 이름 칸(별명)과 숫자 4자리 개인 비밀번호 칸은 자동완성을 끈다.
+  assert.ok(!html.includes('autocomplete="name"'), "이름 칸에 autocomplete=name 금지");
+  for (const id of ["join-name", "create-name", "join-pin", "create-pin", "join-code",
+    "create-room-name", "create-region", "join-avoid", "create-avoid"]) {
+    const tag = html.match(new RegExp(`<input id="${id}"[^>]*>`));
+    assert.ok(tag, `${id} 입력칸이 있다`);
+    assert.ok(tag[0].includes('autocomplete="off"'), `${id} 자동완성 끄기`);
+  }
+  for (const id of ["mf-current-pin", "mf-new-pin"]) {
+    const tag = appJs.match(new RegExp(`<input id="${id}"[^>]*>`));
+    assert.ok(tag && tag[0].includes('autocomplete="off"'), `${id} 자동완성 끄기`);
+  }
+  assert.ok(css.includes("touch-action: manipulation"), "입력칸 터치 지연·가로채기 방지");
+});
