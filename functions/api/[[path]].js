@@ -18,6 +18,10 @@ const MAX_PRICE = 100000000; // 1억 원
 const FAIL_LIMIT = 8;
 const LOCK_MINUTES = 5;
 const MAX_BODY_BYTES = 100000;
+// 사진(Data URL)을 포함하는 요청 본문 상한. 사진 문자열 상한 220,000자 + 나머지 필드를 넉넉히 담는다.
+const MAX_PHOTO_BODY_BYTES = 300000;
+const MAX_PHOTO_DATA_LENGTH = 220000; // 약 160KB 바이너리 수준 (브라우저 자동 압축 후 목표는 180,000자 이하)
+const PHOTO_DATA_PATTERN = /^data:image\/(?:jpeg|jpg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/i;
 const MAX_COMMENT_LENGTH = 500;
 const MAX_COMMENTS_PER_RECIPE = 500;
 const MAX_SHARED_LIST = 100;
@@ -353,6 +357,20 @@ function parseAvoid(value) {
   }
   return out;
 }
+// 레시피 대표 사진/댓글 사진(Data URL) 검증.
+// - null·빈 문자열은 사진 없음(제거)으로 본다.
+// - JPG·PNG·WebP Base64 Data URL 만 허용한다(SVG·HTML 등 스크립트 위험 포맷 차단).
+function parsePhotoData(value) {
+  if (value === undefined || value === null || value === "") return null;
+  if (typeof value !== "string") fail(400, "사진 형식이 올바르지 않습니다.");
+  if (value.length > MAX_PHOTO_DATA_LENGTH) {
+    fail(400, "사진 용량이 너무 큽니다. 더 작은 사진을 선택해 주세요.");
+  }
+  if (!PHOTO_DATA_PATTERN.test(value)) {
+    fail(400, "사진 형식이 올바르지 않습니다. JPG·PNG·WebP 이미지만 올릴 수 있어요.");
+  }
+  return value;
+}
 function parsePassword(value) {
   if (typeof value !== "string") fail(400, "방 비밀번호 형식이 올바르지 않습니다.");
   const pw = value.trim();
@@ -361,9 +379,9 @@ function parsePassword(value) {
 }
 const normalizeCode = (v) => (typeof v === "string" ? v.toUpperCase().replace(/[^A-Z0-9]/g, "") : "");
 
-async function readJson(request) {
+async function readJson(request, maxBytes = MAX_BODY_BYTES) {
   const text = await request.text();
-  if (text.length > MAX_BODY_BYTES) fail(413, "요청이 너무 큽니다.");
+  if (text.length > maxBytes) fail(413, "요청이 너무 큽니다.");
   if (!text) return {};
   let data;
   try { data = JSON.parse(text); } catch { fail(400, "요청 형식이 올바르지 않습니다."); }
@@ -397,6 +415,10 @@ const SHARE_RECIPE_COLUMNS = [
   ["shared_at", "TEXT"],
   ["forked_from_recipe_id", "TEXT"],
   ["forked_from_room_name", "TEXT"],
+  ["photo_data", "TEXT"],
+];
+const SHARE_COMMENT_COLUMNS = [
+  ["photo_data", "TEXT"],
 ];
 function ensureShareSchema(env) {
   const db = env.DB;
@@ -416,8 +438,15 @@ function ensureShareSchema(env) {
       author_member_id TEXT NOT NULL,
       author_name TEXT NOT NULL,
       content TEXT NOT NULL,
+      photo_data TEXT,
       created_at TEXT NOT NULL
     )`);
+    // 예전 DB의 recipe_comments 에 photo_data 컬럼이 없으면 추가한다.
+    const commentCols = await all(env, "PRAGMA table_info(recipe_comments)");
+    const commentNames = new Set(commentCols.map((c) => c.name));
+    for (const [name, def] of SHARE_COMMENT_COLUMNS) {
+      if (!commentNames.has(name)) await run(env, `ALTER TABLE recipe_comments ADD COLUMN ${name} ${def}`);
+    }
     await run(env, "CREATE INDEX IF NOT EXISTS idx_recipes_shared ON recipes(is_shared, shared_at)");
     await run(env, "CREATE INDEX IF NOT EXISTS idx_recipe_comments_recipe ON recipe_comments(recipe_id, created_at)");
   })().catch((e) => {
@@ -590,6 +619,7 @@ function serializeRecipe(row, roomRow, votesByRecipe, members, meId, commentsByR
     sharedAt: row.shared_at || null,
     forkedFromRecipeId: row.forked_from_recipe_id || null,
     forkedFromRoomName: row.forked_from_room_name || "",
+    photoData: row.photo_data || null,
     commentCount: (commentsByRecipe && commentsByRecipe.get(row.id)) || 0,
   };
 }
@@ -609,6 +639,7 @@ function serializeSharedRecipe(row, roomRow, commentCount, myRoomId) {
     sharedAt: row.shared_at || null,
     createdAt: row.created_at, updatedAt: row.updated_at,
     forkedFromRoomName: row.forked_from_room_name || "",
+    photoData: row.photo_data || null,
     commentCount: commentCount || 0,
     factor: Math.round(factor * 1000) / 1000,
     myBaseServings: roomRow ? roomRow.base_servings : null,
@@ -618,7 +649,7 @@ function serializeComment(row, auth) {
   return {
     id: row.id, recipeId: row.recipe_id,
     roomName: row.room_name, authorName: row.author_name,
-    content: row.content, createdAt: row.created_at,
+    content: row.content, photoData: row.photo_data || null, createdAt: row.created_at,
     isMine: row.room_id === auth.roomId && row.author_member_id === auth.memberId,
   };
 }
@@ -1010,13 +1041,14 @@ async function handleListRecipes(env, auth) {
 }
 
 async function handleCreateRecipe(request, env, auth) {
-  const body = await readJson(request);
+  const body = await readJson(request, MAX_PHOTO_BODY_BYTES);
   const room = await requireRoomRow(env, auth);
   const title = parseName(body.title, "메뉴 이름", 50);
   const description = parseOptionalText(body.description, 200, "설명");
   const baseServings = body.baseServings === undefined ? 4 : parseServings(body.baseServings);
   const ingredients = parseIngredientsInput(body.ingredients);
   const steps = parseOptionalText(body.steps, 2000, "조리 순서");
+  const photoData = "photoData" in body ? parsePhotoData(body.photoData) : null;
 
   const cnt = await first(env, "SELECT COUNT(*) AS c FROM recipes WHERE room_id = ?", auth.roomId);
   if (cnt && cnt.c >= MAX_RECIPES_PER_ROOM) fail(409, "레시피가 너무 많아요. 쓰지 않는 메뉴를 정리해 주세요.");
@@ -1026,9 +1058,9 @@ async function handleCreateRecipe(request, env, auth) {
 
   const id = newId();
   const now = nowIso();
-  await run(env, `INSERT INTO recipes (id, room_id, title, description, base_servings, ingredients, steps, is_seed, created_by, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
-    id, auth.roomId, title, description, baseServings, JSON.stringify(ingredients), steps, auth.memberId, now, now);
+  await run(env, `INSERT INTO recipes (id, room_id, title, description, base_servings, ingredients, steps, is_seed, created_by, created_at, updated_at, photo_data)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+    id, auth.roomId, title, description, baseServings, JSON.stringify(ingredients), steps, auth.memberId, now, now, photoData);
   const row = await first(env, "SELECT * FROM recipes WHERE id = ?", id);
   const members = await getRoomMembers(env, auth);
   const recipe = await recipeToPayload(env, row, room, members, auth.memberId);
@@ -1036,7 +1068,7 @@ async function handleCreateRecipe(request, env, auth) {
 }
 
 async function handlePatchRecipe(request, env, auth, recipeId) {
-  const body = await readJson(request);
+  const body = await readJson(request, MAX_PHOTO_BODY_BYTES);
   const room = await requireRoomRow(env, auth);
   const row = await first(env, "SELECT * FROM recipes WHERE id = ? AND room_id = ?", recipeId, auth.roomId);
   if (!row) fail(404, "레시피를 찾을 수 없어요.");
@@ -1053,6 +1085,7 @@ async function handlePatchRecipe(request, env, auth, recipeId) {
   if ("baseServings" in body) { sets.push("base_servings = ?"); args.push(parseServings(body.baseServings)); }
   if ("ingredients" in body) { sets.push("ingredients = ?"); args.push(JSON.stringify(parseIngredientsInput(body.ingredients))); }
   if ("steps" in body) { sets.push("steps = ?"); args.push(parseOptionalText(body.steps, 2000, "조리 순서")); }
+  if ("photoData" in body) { sets.push("photo_data = ?"); args.push(parsePhotoData(body.photoData)); }
   if (!sets.length) fail(400, "바꿀 내용이 없어요.");
   sets.push("updated_at = ?"); args.push(nowIso());
   await run(env, `UPDATE recipes SET ${sets.join(", ")} WHERE id = ? AND room_id = ?`, ...args, recipeId, auth.roomId);
@@ -1145,10 +1178,10 @@ async function handleImportSharedRecipe(env, auth, sourceId) {
   const id = newId();
   const now = nowIso();
   await run(env, `INSERT INTO recipes (id, room_id, title, description, base_servings, ingredients, steps, is_seed,
-      created_by, created_at, updated_at, is_shared, shared_at, forked_from_recipe_id, forked_from_room_name)
-    VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 0, NULL, ?, ?)`,
+      created_by, created_at, updated_at, is_shared, shared_at, forked_from_recipe_id, forked_from_room_name, photo_data)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 0, NULL, ?, ?, ?)`,
     id, auth.roomId, title, src.description || "", src.base_servings, src.ingredients, src.steps || "",
-    auth.memberId, now, now, src.id, src.room_name);
+    auth.memberId, now, now, src.id, src.room_name, src.photo_data || null);
   const row = await first(env, "SELECT * FROM recipes WHERE id = ?", id);
   const members = await getRoomMembers(env, auth);
   const recipe = await recipeToPayload(env, row, room, members, auth.memberId);
@@ -1169,11 +1202,12 @@ async function handleListSharedComments(env, auth, recipeId) {
 }
 
 async function handleCreateSharedComment(request, env, auth, recipeId) {
-  const body = await readJson(request);
+  const body = await readJson(request, MAX_PHOTO_BODY_BYTES);
   if (typeof body.content !== "string") fail(400, "댓글 내용을 입력해 주세요.");
   const content = normalizeDisplayText(body.content);
   if (!content) fail(400, "댓글 내용을 입력해 주세요.");
   if (charLen(content) > MAX_COMMENT_LENGTH) fail(400, `댓글은 ${MAX_COMMENT_LENGTH}자 이내로 입력해 주세요.`);
+  const photoData = "photoData" in body ? parsePhotoData(body.photoData) : null;
   await requireSharedRecipe(env, recipeId);
   const cnt = await first(env, "SELECT COUNT(*) AS c FROM recipe_comments WHERE recipe_id = ?", recipeId);
   if (cnt && cnt.c >= MAX_COMMENTS_PER_RECIPE) fail(409, "댓글이 너무 많아요. 새 댓글을 더 달 수 없어요.");
@@ -1181,9 +1215,9 @@ async function handleCreateSharedComment(request, env, auth, recipeId) {
   if (!room) fail(401, "다시 들어가 주세요.");
   const id = newId();
   const now = nowIso();
-  await run(env, `INSERT INTO recipe_comments (id, recipe_id, room_id, room_name, author_member_id, author_name, content, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    id, recipeId, auth.roomId, room.name, auth.memberId, auth.memberName, content, now);
+  await run(env, `INSERT INTO recipe_comments (id, recipe_id, room_id, room_name, author_member_id, author_name, content, photo_data, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    id, recipeId, auth.roomId, room.name, auth.memberId, auth.memberName, content, photoData, now);
   const row = await first(env, "SELECT * FROM recipe_comments WHERE id = ?", id);
   return json({ comment: serializeComment(row, auth) }, 201);
 }

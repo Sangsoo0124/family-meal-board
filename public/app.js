@@ -78,6 +78,9 @@
     shopView: "list",    // list | store
     nearby: null,
     previewCode: null,
+    recipePhoto: null,   // 레시피 시트에서 편집 중인 완성 사진 Data URL
+    commentPhoto: null,  // 댓글 폼에서 편집 중인 사진 Data URL
+    photoBusy: null,     // 사진 압축 중이면 그 Promise (저장 전에 기다림)
   };
 
   // ============================================================
@@ -141,6 +144,107 @@
       document.body.removeChild(ta);
       return ok;
     } catch { return false; }
+  }
+
+  // ============================================================
+  // 사진 자동 압축 (사진 전용 · 브라우저 Canvas 압축 · D1 무료 저장)
+  // ============================================================
+  const PHOTO_MAX_SIDE = 900;          // 긴 변 최대 900px
+  const PHOTO_FIRST_TARGET = 180000;   // 1차 압축 후 목표 문자열 길이(약 135KB)
+  const PHOTO_HARD_LIMIT = 214000;     // 서버 상한 220,000자보다 여유를 둔 절대 상한
+  const PHOTO_TYPES = new Set(["image/jpeg", "image/jpg", "image/png", "image/webp"]);
+
+  function loadImageFile(file) {
+    return new Promise((resolve, reject) => {
+      const url = URL.createObjectURL(file);
+      const img = new Image();
+      img.addEventListener("load", () => { URL.revokeObjectURL(url); resolve(img); });
+      img.addEventListener("error", () => {
+        URL.revokeObjectURL(url);
+        reject(new UserError("사진을 불러오지 못했어요. 다른 사진으로 시도해 주세요."));
+      });
+      img.src = url;
+    });
+  }
+
+  function pickPhotoMime() {
+    const canvas = document.createElement("canvas");
+    canvas.width = 1;
+    canvas.height = 1;
+    try {
+      return canvas.toDataURL("image/webp", 0.75).startsWith("data:image/webp") ? "image/webp" : "image/jpeg";
+    } catch { return "image/jpeg"; }
+  }
+
+  function canvasPhotoDataUrl(img, maxSide, quality, mime) {
+    const w0 = img.naturalWidth || img.width;
+    const h0 = img.naturalHeight || img.height;
+    const scale = Math.min(1, maxSide / Math.max(w0, h0, 1));
+    const w = Math.max(1, Math.round(w0 * scale));
+    const h = Math.max(1, Math.round(h0 * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(img, 0, 0, w, h);
+    return canvas.toDataURL(mime, quality);
+  }
+
+  async function compressPhotoFile(file) {
+    if (!file) throw new UserError("사진을 선택해 주세요.");
+    const type = String(file.type || "").toLowerCase();
+    if (type.startsWith("video/")) throw new UserError("동영상은 올릴 수 없어요. 사진만 올려 주세요.");
+    if (!type.startsWith("image/")) throw new UserError("사진 파일만 올릴 수 있어요.");
+    if (!PHOTO_TYPES.has(type)) throw new UserError("JPG·PNG·WebP 사진만 올릴 수 있어요.");
+    const img = await loadImageFile(file);
+    const mime = pickPhotoMime();
+    let maxSide = PHOTO_MAX_SIDE;
+    let quality = 0.75; // 0.72~0.78
+    let data = canvasPhotoDataUrl(img, maxSide, quality, mime);
+    let tries = 0;
+    while (data.length > PHOTO_FIRST_TARGET && tries < 6) {
+      tries++;
+      quality = Math.max(0.5, quality - 0.08);
+      maxSide = Math.round(maxSide * 0.82);
+      data = canvasPhotoDataUrl(img, maxSide, quality, mime);
+      if (maxSide < 140) break;
+    }
+    if (data.length > PHOTO_HARD_LIMIT) {
+      // 마지막 수단: 아주 작은 썸네일로 다시 압축
+      data = canvasPhotoDataUrl(img, 320, 0.5, mime);
+    }
+    if (data.length > PHOTO_HARD_LIMIT) {
+      throw new UserError("사진 용량이 너무 큽니다. 더 작은 사진을 선택해 주세요.");
+    }
+    return data;
+  }
+
+  const photoKb = (dataUrl) => Math.max(1, Math.round((dataUrl.length * 3) / 4 / 1024));
+  function photoPreviewInner(dataUrl, alt) {
+    return `<img class="photo-preview-img" src="${esc(dataUrl)}" alt="${esc(alt)}">
+      <span class="photo-size">자동 압축 완료 · 약 ${photoKb(dataUrl)}KB</span>`;
+  }
+  function setRecipePhoto(dataUrl) {
+    state.recipePhoto = dataUrl || null;
+    const box = $("#rf-photo-preview");
+    const clearBtn = $("#rf-photo-clear");
+    if (box) {
+      box.classList.toggle("hidden", !dataUrl);
+      box.innerHTML = dataUrl ? photoPreviewInner(dataUrl, "완성 사진 미리보기") : "";
+    }
+    if (clearBtn) clearBtn.classList.toggle("hidden", !dataUrl);
+  }
+  function setCommentPhoto(dataUrl) {
+    state.commentPhoto = dataUrl || null;
+    const box = $("#comment-photo-preview");
+    const clearBtn = $("#comment-photo-clear");
+    if (box) {
+      box.classList.toggle("hidden", !dataUrl);
+      box.innerHTML = dataUrl ? photoPreviewInner(dataUrl, "댓글 사진 미리보기") : "";
+    }
+    if (clearBtn) clearBtn.classList.toggle("hidden", !dataUrl);
   }
 
   const normalizeCodeInput = (v) => String(v || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6);
@@ -423,6 +527,7 @@
           <h3 class="recipe-title">${esc(r.title)}</h3>
           ${r.description ? `<p class="recipe-desc">${esc(r.description)}</p>` : ""}
         </div>
+        ${r.photoData ? `<img class="recipe-thumb" src="${esc(r.photoData)}" alt="${esc(r.title)} 완성 사진" loading="lazy">` : ""}
       </div>
       <div class="recipe-meta">
         <span class="badge badge-room">🏠 ${esc(r.roomName)} 방</span>
@@ -481,6 +586,7 @@
           <h3 class="recipe-title">${esc(r.title)}</h3>
           ${r.description ? `<p class="recipe-desc">${esc(r.description)}</p>` : ""}
         </div>
+        ${r.photoData ? `<img class="recipe-thumb" src="${esc(r.photoData)}" alt="${esc(r.title)} 완성 사진" loading="lazy">` : ""}
       </div>
       <div class="recipe-meta">
         <span class="badge badge-servings">${r.baseServings}인분 → ${roomBase}인분</span>
@@ -1027,6 +1133,8 @@
     $("#sheet").innerHTML = "";
     document.body.classList.remove("sheet-open");
     state.sharedDetailId = null;
+    state.recipePhoto = null;
+    state.commentPhoto = null;
   }
 
   function openRecipeDetail(id) {
@@ -1035,6 +1143,7 @@
     const roomBase = state.data.room.baseServings;
     openSheet(`${sheetHead(r.title)}
       <div class="sheet-body">
+        ${r.photoData ? `<img class="recipe-photo-lg" src="${esc(r.photoData)}" alt="${esc(r.title)} 완성 사진">` : ""}
         ${r.description ? `<p class="recipe-desc">${esc(r.description)}</p>` : ""}
         <div class="recipe-meta">
           <span class="badge badge-servings">${r.baseServings}인분 → ${roomBase}인분</span>
@@ -1060,6 +1169,7 @@
       return;
     }
     state.sharedDetailId = id;
+    state.commentPhoto = null;
     const roomBase = state.data.room.baseServings;
     const factorText = r.factor === 1 ? "그대로" : `×${fmtQty(r.factor)}`;
     openSheet(`${sheetHead(r.title)}
@@ -1071,6 +1181,7 @@
           <span class="badge badge-factor">${factorText}</span>
           ${r.forkedFromRoomName ? `<span class="badge badge-fork">출처: ${esc(r.forkedFromRoomName)} 방</span>` : ""}
         </div>
+        ${r.photoData ? `<img class="recipe-photo-lg" src="${esc(r.photoData)}" alt="${esc(r.title)} 완성 사진">` : ""}
         ${r.description ? `<p class="recipe-desc">${esc(r.description)}</p>` : ""}
         <h4 class="sheet-sub">재료 비교 — ${esc(r.roomName)} 방 ${r.baseServings}인분 ↔ 우리 집 ${roomBase}인분</h4>
         ${ingredientTableHtml(r, roomBase, `${r.roomName} 방 ${r.baseServings}인분`)}
@@ -1083,8 +1194,16 @@
           <h4 class="sheet-sub">댓글 <span id="comment-count">${r.commentCount}</span></h4>
           <div id="comment-list"><p class="muted comment-empty">댓글을 불러오는 중…</p></div>
           <form id="comment-form" class="comment-form" data-id="${r.id}" novalidate>
-            <input id="comment-input" maxlength="500" autocomplete="off" placeholder="이 레시피에 한마디 남겨 주세요 (500자 이내)" aria-label="댓글 내용">
-            <button type="submit" class="primary-btn small">댓글 등록</button>
+            <div class="comment-form-row">
+              <input id="comment-input" maxlength="500" autocomplete="off" placeholder="이 레시피에 한마디 남겨 주세요 (500자 이내)" aria-label="댓글 내용">
+              <button type="submit" class="primary-btn small">댓글 등록</button>
+            </div>
+            <div class="photo-pick-row">
+              <label for="comment-photo" class="photo-pick-btn">📷 사진 첨부 (선택)</label>
+              <input id="comment-photo" type="file" accept="image/*" class="photo-input" aria-label="댓글 사진 첨부">
+              <button type="button" id="comment-photo-clear" class="secondary-btn small hidden" data-action="remove-comment-photo">사진 빼기</button>
+            </div>
+            <div id="comment-photo-preview" class="photo-preview-box hidden"></div>
           </form>
         </section>
       </div>`);
@@ -1120,6 +1239,7 @@
           ${c.isMine ? `<button type="button" class="text-btn danger-text comment-del" data-action="delete-shared-comment" data-recipe-id="${recipeId}" data-id="${c.id}">삭제</button>` : ""}
         </div>
         <p class="comment-content">${esc(c.content)}</p>
+        ${c.photoData ? `<img class="comment-photo" src="${esc(c.photoData)}" alt="${esc(c.authorName)} 님의 조리 사진" loading="lazy">` : ""}
       </li>`).join("")}</ul>`;
   }
 
@@ -1137,6 +1257,8 @@
     const isEdit = !!recipe;
     const r = recipe || { title: "", description: "", baseServings: 4, ingredients: [], steps: "" };
     const list = r.ingredients && r.ingredients.length ? r.ingredients : [{ name: "", qty: "", unit: "" }];
+    const photo = r.photoData || null;
+    state.recipePhoto = photo;
     openSheet(`${sheetHead(isEdit ? "레시피 수정" : "새 레시피")}
       <form id="recipe-form" class="sheet-body" data-id="${isEdit ? r.id : ""}" novalidate>
         <label for="rf-title">메뉴 이름</label>
@@ -1150,6 +1272,16 @@
           <div id="ing-rows">${list.map(ingRowHtml).join("")}</div>
           <button type="button" class="secondary-btn small" data-action="add-ing-row">＋ 재료 추가</button>
         </fieldset>
+        <div class="photo-field">
+          <span class="field-label">완성 사진 (선택 · 자동 압축)</span>
+          <div class="photo-pick-row">
+            <label for="rf-photo" class="photo-pick-btn">📷 사진 선택</label>
+            <input id="rf-photo" type="file" accept="image/*" class="photo-input" aria-label="완성 사진 선택">
+            <button type="button" id="rf-photo-clear" class="secondary-btn small${photo ? "" : " hidden"}" data-action="remove-recipe-photo">사진 빼기</button>
+          </div>
+          <p class="hint">사진은 고르는 순간 긴 변 900px 이하로 자동 압축돼요. 동영상은 올릴 수 없어요.</p>
+          <div id="rf-photo-preview" class="photo-preview-box${photo ? "" : " hidden"}">${photo ? photoPreviewInner(photo, "완성 사진 미리보기") : ""}</div>
+        </div>
         <label for="rf-steps">조리 순서 (선택)</label>
         <textarea id="rf-steps" name="steps" rows="5" maxlength="2000" placeholder="1. …&#10;2. …">${esc(r.steps)}</textarea>
         <div class="sheet-actions">
@@ -1436,7 +1568,8 @@
       if (!Number.isInteger(baseServings) || baseServings < 1 || baseServings > 30) throw new UserError("원래 기준 인분은 1~30 사이 숫자로 입력해 주세요.");
       const ingredients = collectIngredients(form);
       const steps = form.querySelector('[name="steps"]').value.trim();
-      const payload = { title, description, baseServings, ingredients, steps };
+      if (state.photoBusy) await state.photoBusy;
+      const payload = { title, description, baseServings, ingredients, steps, photoData: state.recipePhoto || null };
       if (id) await api("PATCH", `/recipes/${id}`, payload);
       else await api("POST", "/recipes", payload);
       closeSheet();
@@ -1450,8 +1583,12 @@
       const content = input ? input.value.trim() : "";
       if (!content) throw new UserError("댓글 내용을 입력해 주세요.");
       if ([...content].length > 500) throw new UserError("댓글은 500자 이내로 입력해 주세요.");
-      await api("POST", `/shared-recipes/${id}/comments`, { content });
+      if (state.photoBusy) await state.photoBusy;
+      await api("POST", `/shared-recipes/${id}/comments`, { content, photoData: state.commentPhoto || null });
       if (input) input.value = "";
+      setCommentPhoto(null);
+      const fileInput = $("#comment-photo");
+      if (fileInput) fileInput.value = "";
       if (state.sharedDetailId === id) {
         try {
           const res = await api("GET", `/shared-recipes/${id}/comments`);
@@ -1803,6 +1940,20 @@
         return;
       }
 
+      case "remove-recipe-photo": {
+        setRecipePhoto(null);
+        const input = $("#rf-photo");
+        if (input) input.value = "";
+        return;
+      }
+
+      case "remove-comment-photo": {
+        setCommentPhoto(null);
+        const input = $("#comment-photo");
+        if (input) input.value = "";
+        return;
+      }
+
       case "close-sheet":
         closeSheet();
         return;
@@ -1958,6 +2109,37 @@
     if (el.id === "plaza-sort") {
       state.plazaSort = el.value === "comments" ? "comments" : "latest";
       loadSharedRecipes();
+      return;
+    }
+    if (el.id === "rf-photo" || el.id === "comment-photo") {
+      const file = el.files && el.files[0];
+      if (!file) return;
+      const isRecipe = el.id === "rf-photo";
+      const box = isRecipe ? $("#rf-photo-preview") : $("#comment-photo-preview");
+      const clearBtn = isRecipe ? $("#rf-photo-clear") : $("#comment-photo-clear");
+      if (box) {
+        box.classList.remove("hidden");
+        box.innerHTML = `<span class="photo-size">사진을 압축하는 중…</span>`;
+      }
+      if (clearBtn) clearBtn.classList.add("hidden");
+      state.photoBusy = (async () => {
+        try {
+          const dataUrl = await compressPhotoFile(file);
+          if (!document.body.contains(el)) return;
+          if (isRecipe) setRecipePhoto(dataUrl);
+          else setCommentPhoto(dataUrl);
+          toast(`사진을 자동 압축했어요 (약 ${photoKb(dataUrl)}KB).`);
+        } catch (err) {
+          if (!document.body.contains(el)) return;
+          // 실패하면 이전 사진 상태로 되돌린다
+          if (isRecipe) setRecipePhoto(state.recipePhoto);
+          else setCommentPhoto(state.commentPhoto);
+          toast(err instanceof UserError ? err.message : "사진을 처리하지 못했어요. 다른 사진으로 시도해 주세요.", "err");
+        } finally {
+          state.photoBusy = null;
+          el.value = "";
+        }
+      })();
       return;
     }
     if (el.matches && el.matches('select[data-action="item-store"]')) {

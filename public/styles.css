@@ -261,7 +261,8 @@ h2.section-title { font-size: 21px; margin: 16px 2px 4px; color: var(--accent-da
 .shared-preview { margin-top: 4px; }
 .recipe-toolbar input { margin: 0; flex: 1; }
 .recipe-toolbar .primary-btn { flex: 0 0 auto; white-space: nowrap; }
-.recipe-head { display: flex; justify-content: space-between; gap: 8px; }
+.recipe-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+.recipe-head > div { flex: 1; min-width: 0; }
 .recipe-card { padding: 15px 16px; }
 .recipe-title { margin: 0; font-size: 17.5px; color: var(--accent-dark); }
 .recipe-desc { margin: 3px 0 0; color: var(--muted); font-size: 13px; }
@@ -452,9 +453,42 @@ h2.section-title { font-size: 21px; margin: 16px 2px 4px; color: var(--accent-da
 .comment-del { margin-left: auto; padding: 0 2px; font-size: 12px; }
 .comment-content { margin: 0; font-size: 13.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .comment-empty { margin: 8px 0 10px; font-size: 13px; }
-.comment-form { display: flex; gap: 6px; align-items: center; margin: 8px 0 6px; }
-.comment-form input { margin: 0; flex: 1; min-width: 0; }
+.comment-form { display: flex; flex-direction: column; gap: 6px; margin: 8px 0 6px; }
+.comment-form-row { display: flex; gap: 6px; align-items: center; }
+.comment-form-row input { margin: 0; flex: 1; min-width: 0; }
 .comment-form .primary-btn { flex: 0 0 auto; white-space: nowrap; padding: 11px 12px; font-size: 13.5px; }
+
+/* ---------- 사진 공유 (사진 전용 · 브라우저 자동 압축) ---------- */
+.photo-field { margin-bottom: 12px; }
+.field-label { display: block; font-size: 13.5px; font-weight: 700; color: var(--accent-dark); margin-bottom: 6px; }
+.photo-pick-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 4px 0; }
+.photo-pick-btn {
+  display: inline-flex; align-items: center; gap: 4px; width: auto; margin: 0;
+  border: 1px dashed var(--accent); background: var(--accent-soft); color: var(--accent-dark);
+  border-radius: 10px; padding: 8px 12px; font-size: 13px; font-weight: 700; cursor: pointer;
+}
+.photo-input {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0 0 0 0); opacity: 0; border: 0;
+}
+.photo-preview-box { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; }
+.photo-preview-img {
+  display: block; max-width: 100%; max-height: 200px; width: auto; height: auto;
+  border-radius: 12px; border: 1px solid var(--border); background: #f6f4ec; object-fit: contain;
+}
+.photo-size { font-size: 12px; color: var(--muted); }
+.recipe-thumb {
+  width: 76px; height: 76px; flex: 0 0 auto; object-fit: cover;
+  border-radius: 12px; border: 1px solid var(--border); background: #f6f4ec;
+}
+.recipe-photo-lg {
+  display: block; width: 100%; max-height: 360px; height: auto; object-fit: contain;
+  border-radius: 14px; border: 1px solid var(--border); background: #f6f4ec; margin: 8px 0 10px;
+}
+.comment-photo {
+  display: block; max-width: min(100%, 320px); max-height: 240px; width: auto; height: auto; object-fit: contain;
+  border-radius: 10px; border: 1px solid var(--border); background: #f6f4ec; margin: 6px 0 2px;
+}
 
 .pick-list { display: flex; flex-direction: column; gap: 6px; }
 .pick-item {

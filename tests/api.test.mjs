@@ -13,11 +13,11 @@ const { handleApi } = await import(pathToFileURL(path.join(__dirname, "../functi
 let sqliteMod = null;
 try { sqliteMod = await import("node:sqlite"); } catch { sqliteMod = null; }
 
-async function openDb() {
+async function openDb(schemaText = schemaSql) {
   if (sqliteMod && sqliteMod.DatabaseSync) {
     const db = new sqliteMod.DatabaseSync(":memory:");
     db.exec("PRAGMA foreign_keys = ON;");
-    db.exec(schemaSql);
+    db.exec(schemaText);
     return {
       prepare(sql) {
         return {
@@ -60,7 +60,7 @@ async function openDb() {
     child.stdin.write(`${JSON.stringify({ id, ...payload })}\n`);
   });
   await send({ mode: "exec", sql: "PRAGMA foreign_keys = ON;" });
-  await send({ mode: "exec", sql: schemaSql });
+  await send({ mode: "exec", sql: schemaText });
   return {
     prepare(sql) {
       return {
@@ -1109,6 +1109,172 @@ test("공유 레시피 댓글: 작성·조회·삭제 권한(403)·공유 해제
   assert.equal(plazaAfter.data.recipes.some((r) => r.id === rec.id), false);
 });
 
+test("사진 공유: 레시피·광장·가져오기·댓글 사진 저장과 검증(위험 MIME·용량 차단)", async (t) => {
+  const env = await newEnv(t);
+  const roomA = await createRoom(env, { roomName: "김씨네 식탁", baseServings: 8, name: "상수" });
+  const roomB = await createRoom(env, { roomName: "이씨네 식탁", baseServings: 6, name: "미영" });
+  const cookieA = roomA.cookie;
+  const cookieB = roomB.cookie;
+  const JPEG = "data:image/jpeg;base64," + "A".repeat(1200);
+  const WEBP = "data:image/webp;base64," + "B".repeat(800);
+  const PNG = "data:image/png;base64," + "C".repeat(800);
+  const JPG = "data:image/jpg;base64," + "D".repeat(400);
+
+  // 1) 레시피 대표 사진 저장
+  const made = await call(env, "POST", "/api/recipes", {
+    cookie: cookieA,
+    body: {
+      title: "사진 잡채", description: "사진이 있는 잡채", baseServings: 4,
+      ingredients: [{ name: "당면", qty: 200, unit: "g" }],
+      steps: "1. 볶는다.", photoData: JPEG,
+    },
+  });
+  assert.equal(made.status, 201, JSON.stringify(made.data).slice(0, 300));
+  const rec = made.data.recipe;
+  assert.equal(rec.photoData, JPEG);
+  assert.equal(findRecipe(await getState(env, cookieA), "사진 잡채").photoData, JPEG);
+
+  // 사진 없이 추가하면 photoData 는 null
+  const plain = await call(env, "POST", "/api/recipes", {
+    cookie: cookieA, body: { title: "사진 없는 국", baseServings: 4, ingredients: [], steps: "" },
+  });
+  assert.equal(plain.status, 201);
+  assert.equal(plain.data.recipe.photoData, null);
+  // 빈 문자열·null 도 사진 없음으로 허용
+  const blank = await call(env, "POST", "/api/recipes", {
+    cookie: cookieA, body: { title: "빈 사진 레시피", baseServings: 4, ingredients: [], steps: "", photoData: "" },
+  });
+  assert.equal(blank.status, 201);
+  assert.equal(blank.data.recipe.photoData, null);
+
+  // 2) 레시피 수정: 교체·제거
+  const patched = await call(env, "PATCH", `/api/recipes/${rec.id}`, { cookie: cookieA, body: { photoData: WEBP } });
+  assert.equal(patched.status, 200);
+  assert.equal(patched.data.recipe.photoData, WEBP);
+  const cleared = await call(env, "PATCH", `/api/recipes/${rec.id}`, { cookie: cookieA, body: { photoData: null } });
+  assert.equal(cleared.status, 200);
+  assert.equal(cleared.data.recipe.photoData, null);
+  assert.equal(findRecipe(await getState(env, cookieA), "사진 잡채").photoData, null);
+  const restored = await call(env, "PATCH", `/api/recipes/${rec.id}`, { cookie: cookieA, body: { photoData: JPEG } });
+  assert.equal(restored.status, 200);
+  assert.equal(restored.data.recipe.photoData, JPEG);
+
+  // 3) 공유 광장 노출
+  assert.equal((await call(env, "POST", `/api/recipes/${rec.id}/share`, { cookie: cookieA, body: {} })).status, 200);
+  const plazaB = await call(env, "GET", "/api/shared-recipes", { cookie: cookieB });
+  assert.equal(plazaB.status, 200);
+  const plazaItem = plazaB.data.recipes.find((r) => r.id === rec.id);
+  assert.ok(plazaItem);
+  assert.equal(plazaItem.photoData, JPEG);
+
+  // 4) 가져오기: photo_data 도 함께 복사
+  const imported = await call(env, "POST", `/api/shared-recipes/${rec.id}/import`, { cookie: cookieB, body: {} });
+  assert.equal(imported.status, 201);
+  assert.equal(imported.data.recipe.photoData, JPEG);
+  const copyInState = findRecipe(await getState(env, cookieB), "사진 잡채");
+  assert.equal(copyInState.photoData, JPEG);
+
+  // 5) 댓글 사진 첨부·조회
+  const withPhoto = await call(env, "POST", `/api/shared-recipes/${rec.id}/comments`, {
+    cookie: cookieB, body: { content: "따라 해봤어요", photoData: PNG },
+  });
+  assert.equal(withPhoto.status, 201, JSON.stringify(withPhoto.data).slice(0, 300));
+  assert.equal(withPhoto.data.comment.photoData, PNG);
+  const textOnly = await call(env, "POST", `/api/shared-recipes/${rec.id}/comments`, {
+    cookie: cookieB, body: { content: "사진 없는 댓글" },
+  });
+  assert.equal(textOnly.status, 201);
+  assert.equal(textOnly.data.comment.photoData, null);
+  const commentList = await call(env, "GET", `/api/shared-recipes/${rec.id}/comments`, { cookie: cookieA });
+  assert.equal(commentList.status, 200);
+  assert.equal(commentList.data.comments[0].photoData, PNG);
+  assert.equal(commentList.data.comments[0].content, "따라 해봤어요");
+  assert.equal(commentList.data.comments[1].photoData, null);
+
+  // 6) 허용되지 않은 MIME·형식 차단 (SVG 등 스크립트 위험 포맷 포함 400)
+  const SVG = "data:image/svg+xml;base64," + Buffer.from("<svg xmlns='http://www.w3.org/2000/svg' onload='alert(1)'/>").toString("base64");
+  for (const bad of [SVG, "data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==", "javascript:alert(1)", "data:image/gif;base64,AAAA", "https://example.com/a.jpg", 123]) {
+    const res = await call(env, "POST", "/api/recipes", {
+      cookie: cookieA, body: { title: "나쁜 사진 " + String(bad).slice(-8), baseServings: 4, ingredients: [], steps: "", photoData: bad },
+    });
+    assert.equal(res.status, 400, `허용되지 않은 사진은 400이어야 한다: ${String(bad).slice(0, 40)}`);
+  }
+  // 잘못된 형식의 수정은 기존 사진을 바꾸지 않는다
+  assert.equal((await call(env, "PATCH", `/api/recipes/${rec.id}`, { cookie: cookieA, body: { photoData: SVG } })).status, 400);
+  assert.equal(findRecipe(await getState(env, cookieA), "사진 잡채").photoData, JPEG);
+  // 댓글에도 같은 검증 적용
+  assert.equal((await call(env, "POST", `/api/shared-recipes/${rec.id}/comments`, { cookie: cookieB, body: { content: "svg", photoData: SVG } })).status, 400);
+  assert.equal((await call(env, "POST", `/api/shared-recipes/${rec.id}/comments`, { cookie: cookieB, body: { content: "html", photoData: "data:text/html;base64,AAAA" } })).status, 400);
+
+  // 7) 크기 상한: 220,000자 초과는 400 + 안내 문구, 정확히 220,000자는 허용
+  const prefix = "data:image/jpeg;base64,";
+  const tooBig = prefix + "A".repeat(220000 - prefix.length + 1);
+  assert.equal(tooBig.length, 220001);
+  const bigRes = await call(env, "POST", "/api/recipes", {
+    cookie: cookieA, body: { title: "너무 큰 사진", baseServings: 4, ingredients: [], steps: "", photoData: tooBig },
+  });
+  assert.equal(bigRes.status, 400);
+  assert.ok(bigRes.data.error.includes("사진 용량이 너무 큽니다"), bigRes.data.error);
+  const bigComment = await call(env, "POST", `/api/shared-recipes/${rec.id}/comments`, {
+    cookie: cookieB, body: { content: "너무 큰 댓글 사진", photoData: tooBig },
+  });
+  assert.equal(bigComment.status, 400);
+  assert.ok(bigComment.data.error.includes("사진 용량이 너무 큽니다"));
+
+  const maxPrefix = "data:image/jpg;base64,";
+  const maxLen = maxPrefix + "D".repeat(220000 - maxPrefix.length);
+  assert.equal(maxLen.length, 220000);
+  const okMax = await call(env, "POST", "/api/recipes", {
+    cookie: cookieA, body: { title: "꽉 찬 사진", baseServings: 4, ingredients: [], steps: "", photoData: maxLen },
+  });
+  assert.equal(okMax.status, 201, JSON.stringify(okMax.data).slice(0, 200));
+  assert.equal(okMax.data.recipe.photoData.length, 220000);
+  // JPG 확장자 MIME 도 허용된다
+  const jpgRes = await call(env, "PATCH", `/api/recipes/${rec.id}`, { cookie: cookieA, body: { photoData: JPG } });
+  assert.equal(jpgRes.status, 200);
+  assert.equal(jpgRes.data.recipe.photoData, JPG);
+});
+
+test("기존 DB(photo_data 컬럼 없는 스키마)도 ensureShareSchema가 무중단 보강한다", async (t) => {
+  const oldSchema = schemaSql
+    .replace(/,([^\n]*)\n  photo_data TEXT[^\n]*\n\);/g, "$1\n);")
+    .replace(/\n  photo_data TEXT,[^\n]*/g, "");
+  assert.ok(!oldSchema.includes("photo_data"), "이전 스키마 시뮬레이션에 photo_data 가 없어야 한다");
+  const DB = await openDb(oldSchema);
+  t.after(() => DB.close());
+  const env = { DB };
+
+  const roomA = await createRoom(env, { roomName: "옛날 식탁", baseServings: 6, name: "상수" });
+  const roomB = await createRoom(env, { roomName: "옆집 식탁", baseServings: 4, name: "미영" });
+  // 인증 요청을 보내면 ensureShareSchema 가 recipes·recipe_comments 의 photo_data 컬럼을 보강한다
+  await getState(env, roomA.cookie);
+  await getState(env, roomB.cookie);
+
+  const PHOTO = "data:image/webp;base64," + "E".repeat(600);
+  const made = await call(env, "POST", "/api/recipes", {
+    cookie: roomA.cookie,
+    body: { title: "보강 후 사진 레시피", baseServings: 4, ingredients: [], steps: "", photoData: PHOTO },
+  });
+  assert.equal(made.status, 201, JSON.stringify(made.data).slice(0, 300));
+  assert.equal(made.data.recipe.photoData, PHOTO);
+
+  const recId = made.data.recipe.id;
+  assert.equal((await call(env, "POST", `/api/recipes/${recId}/share`, { cookie: roomA.cookie, body: {} })).status, 200);
+  const plazaB = await call(env, "GET", "/api/shared-recipes", { cookie: roomB.cookie });
+  assert.equal(plazaB.data.recipes.find((r) => r.id === recId).photoData, PHOTO);
+
+  const comment = await call(env, "POST", `/api/shared-recipes/${recId}/comments`, {
+    cookie: roomB.cookie, body: { content: "보강 후 댓글 사진", photoData: PHOTO },
+  });
+  assert.equal(comment.status, 201, JSON.stringify(comment.data).slice(0, 300));
+  assert.equal(comment.data.comment.photoData, PHOTO);
+
+  // 두 번째 호출(이미 컬럼이 있는 상태)도 오류 없이 통과해야 한다
+  const again = await call(env, "GET", "/api/shared-recipes", { cookie: roomB.cookie });
+  assert.equal(again.status, 200);
+  assert.equal(again.data.recipes[0].photoData, PHOTO);
+});
+
 test("정적 검증: 프론트/백엔드 공유 API 경로 일치, CSP·XSS 안전 규칙", async () => {
   const appJs = fs.readFileSync(path.join(__dirname, "../public/app.js"), "utf8");
   const apiJs = fs.readFileSync(path.join(__dirname, "../functions/api/[[path]].js"), "utf8");
@@ -1134,4 +1300,38 @@ test("정적 검증: 프론트/백엔드 공유 API 경로 일치, CSP·XSS 안�
   assert.ok(appJs.includes("${esc(c.content)}"), "댓글 내용은 esc()로 이스케이프");
   assert.ok(appJs.includes("${esc(r.roomName)}"), "방 이름은 esc()로 이스케이프");
   assert.ok(appJs.includes("${esc(c.authorName)}"), "작성자 이름은 esc()로 이스케이프");
+
+  // ---- 사진 공유 기능 정적 검증 ----
+  // CSP: Data URL 이미지 렌더링을 위해 img-src 'self' data: 허용
+  assert.ok(/img-src[^;]*'self'[^;]*data:/.test(headers), "CSP img-src 에 self 와 data: 가 허용되어야 한다");
+  // 클라이언트: 사진 전용(image/*) 입력, Canvas 자동 압축(900px·webp→jpeg·0.72~0.78 품질), 180,000자 목표
+  assert.ok(appJs.includes('accept="image/*"'), "사진 파일 입력은 accept=image/*");
+  assert.ok(appJs.includes("PHOTO_MAX_SIDE = 900"), "긴 변 최대 900px 리사이즈");
+  assert.ok(appJs.includes("PHOTO_FIRST_TARGET = 180000"), "1차 압축 목표 180,000자");
+  assert.ok(appJs.includes('toDataURL("image/webp"') && appJs.includes('"image/jpeg"'), "webp 우선·jpeg 대체 압축");
+  assert.ok(/let quality = 0\.7[2-8]/.test(appJs), "기본 품질 0.72~0.78");
+  assert.ok(appJs.includes("동영상은 올릴 수 없어요"), "동영상 미지원 안내");
+  assert.ok(!/video\//i.test(appJs.replace(/type\.startsWith\("video\/"\)/, "")), "동영상 선택 처리 없음");
+  // 사진 미리보기·빼기·카드 썸네일·상세 큰 사진·댓글 사진 템플릿
+  assert.ok(appJs.includes('data-action="remove-recipe-photo"'), "레시피 사진 빼기 버튼");
+  assert.ok(appJs.includes('data-action="remove-comment-photo"'), "댓글 사진 빼기 버튼");
+  assert.ok(appJs.includes("class=\"recipe-thumb\"") && appJs.includes("${esc(r.photoData)}"), "카드 썸네일 esc 이스케이프");
+  assert.ok(appJs.includes("class=\"recipe-photo-lg\""), "상세 시트 큰 사진");
+  assert.ok(appJs.includes("class=\"comment-photo\"") && appJs.includes("${esc(c.photoData)}"), "댓글 사진 esc 이스케이프");
+  assert.ok(appJs.includes("photoData: state.recipePhoto || null") && appJs.includes("photoData: state.commentPhoto || null"), "레시피·댓글 저장 시 photoData 전송");
+  assert.ok(appJs.includes("완성 사진 (선택 · 자동 압축)") && appJs.includes("📷 사진 첨부 (선택)"), "사진 선택 UI 문구");
+  // 서버: 사진 검증·스키마 보강·응답 연동
+  assert.ok(apiJs.includes("MAX_PHOTO_DATA_LENGTH = 220000"), "서버 사진 문자열 상한 220,000자");
+  assert.ok(apiJs.includes("jpeg|jpg|png|webp") && !apiJs.includes("svg+xml"), "사진 MIME 화이트리스트(SVG 미허용)");
+  assert.ok(apiJs.includes("사진 용량이 너무 큽니다. 더 작은 사진을 선택해 주세요."), "용량 초과 안내 문구");
+  assert.ok(apiJs.includes('["photo_data", "TEXT"]'), "ensureShareSchema photo_data 보강");
+  assert.ok(schemaSql.includes("photo_data TEXT"), "schema.sql 에 photo_data 컬럼");
+  // 위험 포맷(SVG 등)은 서버 검증 정규식의 MIME 화이트리스트에 포함되지 않아야 한다
+  assert.ok(apiJs.includes("^data:image\\/(?:jpeg|jpg|png|webp);base64,"), "사진 Data URL 정규식은 JPG·PNG·WebP Base64 만 허용");
+  assert.ok(!/PHOTO_DATA_PATTERN[^\n]*svg/i.test(apiJs), "PHOTO_DATA_PATTERN 에 SVG 미포함");
+  const photoPattern = new RegExp("^data:image/(?:jpeg|jpg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$", "i");
+  assert.ok(photoPattern.test("data:image/jpeg;base64,QUJD"), "정상 JPEG 허용");
+  assert.ok(photoPattern.test("data:image/png;base64,QUJD") && photoPattern.test("data:image/webp;base64,QUJD"), "PNG·WebP 허용");
+  assert.ok(!photoPattern.test("data:image/svg+xml;base64,PHN2Zz4="), "SVG 차단");
+  assert.ok(!photoPattern.test("data:text/html;base64,PHNjcmlwdD4="), "HTML 차단");
 });

@@ -52,7 +52,8 @@ CREATE TABLE IF NOT EXISTS recipes (
   is_shared INTEGER NOT NULL DEFAULT 0,      -- 1이면 '모두의 레시피' 광장에 공유 중
   shared_at TEXT,                            -- 광장에 공유한 시각 (공유 내리면 NULL)
   forked_from_recipe_id TEXT,                -- 다른 방 레시피를 가져온 경우 원본 레시피 id
-  forked_from_room_name TEXT                 -- 가져온 원본 방 이름 (출처 표시용)
+  forked_from_room_name TEXT,                -- 가져온 원본 방 이름 (출처 표시용)
+  photo_data TEXT                            -- 완성 사진 1장 (Data URL, 브라우저 자동 압축·선택)
 );
 
 -- 공유 레시피에 남기는 댓글. 방 간 소통용이며, 작성한 방·구성원만 삭제할 수 있다.
@@ -64,6 +65,7 @@ CREATE TABLE IF NOT EXISTS recipe_comments (
   author_member_id TEXT NOT NULL,
   author_name TEXT NOT NULL,
   content TEXT NOT NULL,
+  photo_data TEXT,                           -- 조리 인증·팁 사진 1장 (Data URL, 선택)
   created_at TEXT NOT NULL
 );
 
